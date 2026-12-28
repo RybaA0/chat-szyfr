@@ -5,7 +5,7 @@ import { newId, newInviteCode } from "@/lib/ids";
 import { sha256hex, randomToken } from "@/lib/crypto-server";
 import { sendMail, verifyEmailTemplate } from "@/lib/mailer";
 import { rateLimit } from "@/lib/redis";
-import { ok, bad, clientIp, normEmail, validEmail, validPassword, validUsername } from "@/lib/http";
+import { ok, bad, clientIp, normEmail, validEmail, passwordProblem, validUsername } from "@/lib/http";
 import type { RowDataPacket } from "mysql2";
 
 export async function POST(req: NextRequest) {
@@ -25,7 +25,8 @@ export async function POST(req: NextRequest) {
 
   if (!validUsername(username)) return bad("Nazwa użytkownika: 3-32 znaki, małe litery, cyfry, _.");
   if (!validEmail(email)) return bad("Nieprawidłowy e-mail.");
-  if (!validPassword(password)) return bad("Hasło musi mieć co najmniej 8 znaków.");
+  const problem = passwordProblem(password, { username, email });
+  if (problem) return bad(problem);
 
   const dup = await queryOne<RowDataPacket>(
     "SELECT 1 FROM users WHERE username = ? OR email_norm = ? LIMIT 1",

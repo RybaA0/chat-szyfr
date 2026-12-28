@@ -2,6 +2,8 @@ import { NextRequest } from "next/server";
 import { query, queryOne } from "@/lib/db";
 import { currentUser } from "@/lib/auth";
 import { ok, bad } from "@/lib/http";
+import { isBlockedDirect } from "@/lib/blocks-server";
+import { ACTIVE_MEMBER_DEVICES } from "@/lib/devices-server";
 import type { RowDataPacket } from "mysql2";
 
 type DevRow = RowDataPacket & {
@@ -15,7 +17,7 @@ const b64url = (buf: Buffer): string =>
   Buffer.from(buf).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
 /**
- * GET — dla członka konwersacji: wszystkie urządzenia wszystkich członków
+ * GET — dla członka konwersacji: aktywne urządzenia wszystkich członków
  * wraz z kluczami publicznymi x25519, aby nadawca mógł zaszyfrować klucz grupowy
  * osobno dla każdego urządzenia.
  * Zwraca: [{ userId, deviceId, x25519(b64url) }]
@@ -35,13 +37,13 @@ export async function GET(_req: NextRequest, { params }: { params: Promise<{ id:
   );
   if (!member) return bad("Brak dostępu.", 403);
 
+  // Rozmowa 1-na-1 z blokadą: tylko moje urządzenia. Grupy bez zmian.
+  const onlyMine = await isBlockedDirect(conversationId, u.id);
+
   const rows = await query<DevRow>(
-    `SELECT d.user_id, d.id AS device_id, dk.identity_x25519
-       FROM conversation_members cm
-       JOIN devices d ON d.user_id = cm.user_id
-       JOIN device_keys dk ON dk.device_id = d.id
-      WHERE cm.conversation_id = ?`,
-    [conversationId],
+    `SELECT a.user_id, a.id AS device_id, a.x25519 AS identity_x25519
+       FROM ${ACTIVE_MEMBER_DEVICES} a${onlyMine ? " WHERE a.user_id = ?" : ""}`,
+    onlyMine ? [conversationId, u.id] : [conversationId],
   );
 
   return ok({

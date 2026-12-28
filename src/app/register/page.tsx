@@ -58,8 +58,8 @@ export default function RegisterPage() {
               <input className="input" type="email" value={form.email} onChange={(e) => setForm({ ...form, email: e.target.value })} autoComplete="email" required />
             </div>
             <div>
-              <label className="mb-1 block text-xs text-zinc-500">Hasło (min. 8 znaków)</label>
-              <input className="input" type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} autoComplete="new-password" required />
+              <label className="mb-1 block text-xs text-zinc-500">Hasło (min. 10 znaków)</label>
+              <input className="input" type="password" value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })} autoComplete="new-password" minLength={10} maxLength={200} required />
             </div>
             {err && <p className="text-sm text-red-600">{err}</p>}
             <button className="btn-accent w-full" disabled={busy}>{busy ? "Tworzę…" : "Załóż konto"}</button>

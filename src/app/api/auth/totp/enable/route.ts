@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { currentUser } from "@/lib/auth";
-import { checkCode, enableTotp } from "@/lib/totp";
+import { consumeTotpCode, enableTotp } from "@/lib/totp";
 import { redis, rateLimit } from "@/lib/redis";
 import { ok, bad } from "@/lib/http";
 import { newInviteCode } from "@/lib/ids";
@@ -23,7 +23,7 @@ export async function POST(req: NextRequest) {
 
   const secret = await redis.get(`totp:setup:${me.id}`);
   if (!secret) return bad("Sesja konfiguracji wygasła. Rozpocznij ponownie.", 410);
-  if (!checkCode(secret, code)) return bad("Nieprawidłowy kod. Spróbuj ponownie.", 401);
+  if (!(await consumeTotpCode(me.id, secret, code))) return bad("Nieprawidłowy kod. Spróbuj ponownie.", 401);
 
   // 8 losowych kodów zapasowych (format XXXXX-XXXXX), jawne pokazane tylko teraz.
   const backupCodes = Array.from({ length: 8 }, () => {

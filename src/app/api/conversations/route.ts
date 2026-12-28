@@ -1,6 +1,8 @@
 import { query } from "@/lib/db";
 import { currentUser } from "@/lib/auth";
 import { ok, bad } from "@/lib/http";
+import { blockStates } from "@/lib/blocks-server";
+import { liveSql } from "@/lib/expiry-server";
 import type { RowDataPacket } from "mysql2";
 
 type ConvRow = RowDataPacket & {
@@ -32,6 +34,7 @@ export async function GET() {
               WHERE m.conversation_id = c.id
                 AND m.sender_id <> ?
                 AND m.deleted_for_all = 0
+                AND ${liveSql("m.")}
                 AND m.id > COALESCE(cm.last_read_message_id, 0)) AS unread
        FROM conversation_members cm
        JOIN conversations c ON c.id = cm.conversation_id
@@ -54,9 +57,12 @@ export async function GET() {
     for (const o of others) if (!otherByConv.has(o.conversation_id)) otherByConv.set(o.conversation_id, o);
   }
 
+  const blocks = await blockStates(u.id, [...otherByConv.values()].map((o) => o.id));
+
   const conversations = convs
     .map((c) => {
       const other = otherByConv.get(c.id);
+      const block = other ? blocks.get(other.id) : undefined;
       return {
         id: c.id,
         type: c.type,
@@ -74,6 +80,8 @@ export async function GET() {
                 avatarUrl: other.avatar_url,
               }
             : null,
+        // Blokada dotyczy tylko rozmów 1-na-1: blocked = w dowolną stronę.
+        ...(c.type === "direct" ? { blockedByMe: !!block?.byMe, blocked: !!block?.any } : {}),
       };
     })
     .sort((a, b) => {

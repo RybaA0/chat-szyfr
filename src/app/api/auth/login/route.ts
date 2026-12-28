@@ -1,12 +1,14 @@
 import { NextRequest } from "next/server";
 import { queryOne } from "@/lib/db";
-import { verifyPassword, setSessionCookie } from "@/lib/auth";
+import { checkPassword, startSession } from "@/lib/auth";
+import { verifyTotpForUser, TOTP_BAD, TOTP_LIMITED } from "@/lib/totp";
 import { rateLimit } from "@/lib/redis";
 import { ok, bad, clientIp, normEmail } from "@/lib/http";
 import type { RowDataPacket } from "mysql2";
 
 type Row = RowDataPacket & {
   id: string;
+  name: string;
   password_hash: string;
   email_verified: number;
   totp_enabled: number;
@@ -28,25 +30,31 @@ export async function POST(req: NextRequest) {
 
   // login = username albo e-mail
   const isEmail = login.includes("@");
-  const user = await queryOne<Row>(
-    `SELECT id, password_hash, email_verified, totp_enabled FROM users
+  const wanted = isEmail ? normEmail(login) : login.toLowerCase();
+  const found = await queryOne<Row>(
+    `SELECT id, ${isEmail ? "email_norm" : "username"} AS name, password_hash, email_verified, totp_enabled FROM users
      WHERE ${isEmail ? "email_norm = ?" : "username = ?"} LIMIT 1`,
-    [isEmail ? normEmail(login) : login.toLowerCase()],
+    [wanted],
   );
+  // Baza utożsamia znaki z akcentem („bób” = „bob”). Liczy się tylko dokładny zapis — inaczej dwa zapisy trafiające
+  // w jeden licznik błędów zdradzałyby, że konto istnieje.
+  const user = found?.name === wanted ? found : null;
   // Ten sam komunikat dla złego loginu i hasła (brak enumeracji).
-  if (!user || !(await verifyPassword(user.password_hash, password))) {
-    await rateLimit(`login:fail:${ip}`, 20, 900);
-    return bad("Nieprawidłowy login lub hasło.", 401);
-  }
+  // Brak konta przechodzi tę samą drogę (limit + argon2), więc czas i odpowiedź są takie same.
+  const pw = await checkPassword(user?.id ?? wanted, user?.password_hash ?? null, password, ip);
+  if (pw === "limited") return bad("Za dużo prób logowania. Spróbuj później.", 429);
+  if (pw === "bad" || !user) return bad("Nieprawidłowy login lub hasło.", 401);
   if (!user.email_verified) return bad("Potwierdź najpierw adres e-mail.", 403);
 
   if (user.totp_enabled) {
-    const code = String(body.totp || "");
+    const code = String(body.totp || "").trim();
     if (!code) return ok({ needTotp: true });
-    const { verifyTotpForUser } = await import("@/lib/totp");
-    if (!(await verifyTotpForUser(user.id, code))) return bad("Nieprawidłowy kod 2FA.", 401);
+    const t = await verifyTotpForUser(user.id, code, { ip });
+    if (t === "limited") return bad(TOTP_LIMITED, 429);
+    if (t === "bad") return bad(TOTP_BAD, 401);
   }
 
-  await setSessionCookie({ uid: user.id, ver: true });
+  // Hasło zmieniono w trakcie logowania → to już stare hasło.
+  if (!(await startSession(user.id, user.password_hash))) return bad("Nieprawidłowy login lub hasło.", 401);
   return ok({ ok: true });
 }

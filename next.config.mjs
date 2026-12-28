@@ -28,9 +28,9 @@ const withPWA = withPWAInit({
 const nextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
-  // Next 16 domyślnie ucina body żądań przechodzących przez proxy.ts do 10 MB (bez błędu!).
-  // Uploady /api/files bywają większe — limit zgodny z client_max_body_size 110m w nginx.
-  experimental: { proxyClientMaxBodySize: "110mb" },
+  // Next 16 domyślnie ucina body żądań przechodzących przez proxy.ts do 10 MB (bez błędu!) i trzyma je w pamięci.
+  // Największe to dowody zadań (6 zdjęć po ok. 2 MB). Pliki z /api/files omijają proxy i mają własny limit.
+  experimental: { proxyClientMaxBodySize: "20mb" },
   async headers() {
     const noStore = [{ key: "Cache-Control", value: "no-cache, no-store, must-revalidate" }];
     return [
@@ -41,6 +41,8 @@ const nextConfig = {
       {
         source: "/:path*",
         headers: [
+          // Przez rok przeglądarka sama wybiera https (tylko ta domena, bez subdomen i bez preload).
+          { key: "Strict-Transport-Security", value: "max-age=31536000" },
           { key: "X-Content-Type-Options", value: "nosniff" },
           { key: "X-Frame-Options", value: "DENY" },
           { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },

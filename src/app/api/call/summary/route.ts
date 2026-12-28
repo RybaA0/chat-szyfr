@@ -1,5 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { currentUser } from "@/lib/auth";
+import { rateLimit } from "@/lib/redis";
+import { readBody } from "@/lib/body-server";
+import { CSRF_ERROR, sameOrigin } from "@/lib/csrf";
 
 // Proxy do Zeusa (KingAi) dla podsumowań rozmów. Dwa tryby (?mode=):
 //  - transcribe: surowe audio (octet-stream) + nagłówek x-mime → tekst (Whisper).
@@ -11,12 +14,17 @@ const KINGAI_URL = (process.env.KINGAI_API_URL || "https://zeusai.pl").replace(/
 const KINGAI_KEY = process.env.KINGAI_API_KEY || "";
 const SUMMARY_MODEL = process.env.KINGAI_SUMMARY_MODEL || "qwen3.6:27b";
 const MAX_AUDIO = 25 * 1024 * 1024; // limit Whispera
+const MAX_TRANSCRIPT = 2 * 1024 * 1024; // JSON z transkryptem (do modelu i tak idzie maks. 200 tys. znaków)
+// CallUI wysyła odcinek co 45 s = 80/h. Podwójny zapas na przerwane odcinki i ponowne włączenie nagrywania;
+// okno godzinne odnawia się w trakcie, więc rozmowa 3 h (240 odcinków) mieści się swobodnie.
+const TRANSCRIBE_PER_HOUR = 160;
 
 function authHeaders(): Record<string, string> {
   return { Authorization: `Bearer ${KINGAI_KEY}` };
 }
 
 export async function POST(req: NextRequest) {
+  if (!sameOrigin(req.headers)) return NextResponse.json({ error: CSRF_ERROR }, { status: 403 });
   const me = await currentUser();
   if (!me) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   if (!KINGAI_KEY) return NextResponse.json({ error: "Brak konfiguracji KINGAI_API_KEY" }, { status: 503 });
@@ -25,9 +33,11 @@ export async function POST(req: NextRequest) {
 
   if (mode === "transcribe") {
     const mime = req.headers.get("x-mime") || "audio/webm";
-    const buf = Buffer.from(await req.arrayBuffer());
+    if (!(await rateLimit(`call:transcribe:${me.id}`, TRANSCRIBE_PER_HOUR, 3600)))
+      return NextResponse.json({ error: "rate_limited" }, { status: 429 });
+    const buf = await readBody(req, MAX_AUDIO);
+    if (!buf) return NextResponse.json({ error: "too_large" }, { status: 413 });
     if (!buf.length) return NextResponse.json({ error: "empty" }, { status: 400 });
-    if (buf.length > MAX_AUDIO) return NextResponse.json({ error: "too_large" }, { status: 413 });
     const audio = buf.toString("base64");
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 70_000);
@@ -48,9 +58,13 @@ export async function POST(req: NextRequest) {
 
   if (mode === "summarize") {
     let body: { transcript?: string };
-    try { body = await req.json(); } catch { return NextResponse.json({ error: "bad_json" }, { status: 400 }); }
-    const transcript = (body.transcript || "").trim();
+    const raw = await readBody(req, MAX_TRANSCRIPT);
+    if (!raw) return NextResponse.json({ error: "Transkrypcja jest za długa." }, { status: 413 });
+    try { body = JSON.parse(raw.toString("utf8")) || {}; } catch { return NextResponse.json({ error: "bad_json" }, { status: 400 }); }
+    const transcript = String(body.transcript || "").trim();
     if (!transcript) return NextResponse.json({ error: "Brak nagranej mowy do streszczenia." }, { status: 400 });
+    if (!(await rateLimit(`call:summarize:${me.id}`, 20, 3600)))
+      return NextResponse.json({ error: "Limit podsumowań: 20 na godzinę. Spróbuj później." }, { status: 429 });
 
     // Próbuj po kolei kilku modeli — który pierwszy odpowie (GPU/Zeus bywa wyłączone).
     const models = [...new Set([SUMMARY_MODEL, "qwen3.6:27b", "zeus-beta", "zeus-koder", "pc1-qwen3.6:27b"])];

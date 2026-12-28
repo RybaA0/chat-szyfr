@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { query, execute } from "@/lib/db";
+import { query, pool } from "@/lib/db";
 import { currentUser } from "@/lib/auth";
 import { newId } from "@/lib/ids";
 import { ok, bad } from "@/lib/http";
@@ -26,7 +26,7 @@ export async function POST(req: NextRequest) {
   const title = String(body.title || "").trim();
   if (!title || title.length > 128) return bad("Nieprawidłowa nazwa grupy.");
 
-  const description = body.description != null ? String(body.description).slice(0, 1024) : null;
+  const description = body.description != null ? String(body.description).slice(0, 512) : null;
 
   // memberIds: unikalne, bez twórcy, same stringi.
   const rawIds = Array.isArray(body.memberIds) ? body.memberIds : [];
@@ -53,22 +53,27 @@ export async function POST(req: NextRequest) {
   }
 
   // Utwórz konwersację typu group (key_epoch = 1) + członkostwa.
+  // W jednej transakcji, żeby po błędzie nie została grupa bez właściciela lub części członków.
   const convId = newId();
-  await execute(
-    "INSERT INTO conversations (id, type, title, description, owner_id, key_epoch) VALUES (?, 'group', ?, ?, ?, 1)",
-    [convId, title, description, u.id],
-  );
-
-  // Twórca = owner, reszta = member.
-  await execute(
-    "INSERT INTO conversation_members (conversation_id, user_id, role) VALUES (?, ?, 'owner')",
-    [convId, u.id],
-  );
-  for (const id of memberIds) {
-    await execute(
-      "INSERT IGNORE INTO conversation_members (conversation_id, user_id, role) VALUES (?, ?, 'member')",
-      [convId, id],
+  const members: [string, string, string][] = [
+    [convId, u.id, "owner"],
+    ...memberIds.map((id): [string, string, string] => [convId, id, "member"]),
+  ];
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    await conn.execute(
+      "INSERT INTO conversations (id, type, title, description, owner_id, key_epoch) VALUES (?, 'group', ?, ?, ?, 1)",
+      [convId, title, description, u.id],
     );
+    // Twórca = owner, reszta = member.
+    await conn.query("INSERT INTO conversation_members (conversation_id, user_id, role) VALUES ?", [members]);
+    await conn.commit();
+  } catch (e) {
+    await conn.rollback().catch(() => {});
+    throw e;
+  } finally {
+    conn.release();
   }
 
   return ok({ conversation: { id: convId, type: "group", title } });

@@ -28,6 +28,20 @@ CREATE TABLE IF NOT EXISTS users (
   UNIQUE KEY uq_users_email (email_norm)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
+-- Sesje logowania (odwoływalne). id = SHA-256(sid); surowy sid jest tylko w podpisanym cookie.
+CREATE TABLE IF NOT EXISTS sessions (
+  id           CHAR(64)     NOT NULL,
+  user_id      CHAR(21)     NOT NULL,
+  created_at   DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  last_seen_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  expires_at   DATETIME     NOT NULL,
+  revoked_at   DATETIME     NULL,
+  label        VARCHAR(80)  NULL,               -- skrót User-Agent
+  PRIMARY KEY (id),
+  KEY idx_sessions_user (user_id),
+  CONSTRAINT fk_sessions_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 -- Jednorazowe tokeny weryfikacji e-mail (przechowywane jako hash SHA-256)
 CREATE TABLE IF NOT EXISTS email_verifications (
   id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
@@ -158,6 +172,7 @@ CREATE TABLE IF NOT EXISTS conversations (
   avatar_url  MEDIUMTEXT   NULL,                -- zdjęcie grupy (mały data URL, jawne)
   owner_id    CHAR(21)     NULL,
   key_epoch   INT UNSIGNED NOT NULL DEFAULT 1,  -- rośnie przy rotacji klucza grupowego
+  rekey_needed TINYINT(1)  NOT NULL DEFAULT 0,  -- 1 = skład się zmniejszył, wymagana wymiana klucza
   disappearing_seconds INT UNSIGNED NOT NULL DEFAULT 0, -- 0 = wyłączone
   dm_key      CHAR(64)     NULL,                -- deterministyczny klucz pary dla 'direct' (sort(uid1,uid2))
   created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -212,7 +227,8 @@ CREATE TABLE IF NOT EXISTS messages (
   edited_message_id BIGINT UNSIGNED NULL,       -- jeśli to edycja — wskazuje oryginał
   edited_at   DATETIME     NULL,
   deleted_for_all TINYINT(1) NOT NULL DEFAULT 0,
-  expires_at  DATETIME     NULL,                -- znikające wiadomości
+  expires_at  DATETIME     NULL,                -- znikające wiadomości (czas lokalny bazy; indeks i zgodność ze starą wersją)
+  expires_ts  BIGINT UNSIGNED NULL,             -- ten sam termin w sekundach uniksowych (rozstrzygający, odporny na zmianę czasu)
   created_at  DATETIME(3)  NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
   PRIMARY KEY (id),
   UNIQUE KEY uq_msg_client (conversation_id, client_id),

@@ -1,6 +1,9 @@
 import { NextRequest, NextResponse } from "next/server";
 import { currentUser } from "@/lib/auth";
 import { query } from "@/lib/db";
+import { rateLimit } from "@/lib/redis";
+import { readBody } from "@/lib/body-server";
+import { CSRF_ERROR, sameOrigin } from "@/lib/csrf";
 import type { RowDataPacket } from "mysql2";
 
 // Integracja Zeusa (KingAi) z czatem:
@@ -23,6 +26,7 @@ function fmtDur(min: number): string {
 }
 
 export async function POST(req: NextRequest) {
+  if (!sameOrigin(req.headers)) return NextResponse.json({ error: CSRF_ERROR }, { status: 403 });
   const me = await currentUser();
   if (!me) return NextResponse.json({ error: "unauthorized" }, { status: 401 });
   const mode = req.nextUrl.searchParams.get("mode") || "";
@@ -31,9 +35,16 @@ export async function POST(req: NextRequest) {
   if (mode === "ask") {
     if (!KINGAI_KEY) return NextResponse.json({ error: "Brak konfiguracji KINGAI_API_KEY" }, { status: 503 });
     let body: { prompt?: string };
-    try { body = await req.json(); } catch { return NextResponse.json({ error: "bad_json" }, { status: 400 }); }
-    const prompt = (body.prompt || "").trim();
+    const raw = await readBody(req, 64 * 1024);
+    if (!raw) return NextResponse.json({ error: "Pytanie jest za długie." }, { status: 413 });
+    try { body = JSON.parse(raw.toString("utf8")) || {}; } catch { return NextResponse.json({ error: "bad_json" }, { status: 400 }); }
+    const prompt = String(body.prompt || "").trim();
     if (!prompt) return NextResponse.json({ error: "Napisz: /zeus <pytanie>" }, { status: 400 });
+    // Limit godzinowy najpierw, żeby odrzucone próby nie zjadały limitu dobowego.
+    if (!(await rateLimit(`zeus:ask:h:${me.id}`, 20, 3600)))
+      return NextResponse.json({ error: "Limit pytań do Zeusa: 20 na godzinę. Spróbuj później." }, { status: 429 });
+    if (!(await rateLimit(`zeus:ask:d:${me.id}`, 100, 86400)))
+      return NextResponse.json({ error: "Limit pytań do Zeusa: 100 na dobę. Spróbuj jutro." }, { status: 429 });
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), 70_000);
     try {
@@ -64,6 +75,8 @@ export async function POST(req: NextRequest) {
   // ── Czas pracy osób w KingAi (z panelu Zeusa) ────────────────────────────
   if (mode === "hours") {
     if (!LINK_KEY) return NextResponse.json({ error: "Brak konfiguracji SZYFR_LINK_KEY" }, { status: 503 });
+    if (!(await rateLimit(`zeus:hours:${me.id}`, 10, 3600)))
+      return NextResponse.json({ error: "Zbyt wiele zapytań o godziny. Spróbuj później." }, { status: 429 });
     const days = Math.min(31, Math.max(0, Number(req.nextUrl.searchParams.get("days") ?? 0)));
     const to = new Date();
     const from = new Date();

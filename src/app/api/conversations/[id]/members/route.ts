@@ -1,7 +1,8 @@
 import { NextRequest } from "next/server";
-import { query, queryOne, execute } from "@/lib/db";
+import { query, queryOne, execute, pool } from "@/lib/db";
 import { currentUser } from "@/lib/auth";
 import { ok, bad } from "@/lib/http";
+import { redis } from "@/lib/redis";
 import type { RowDataPacket } from "mysql2";
 
 type MemberRow = RowDataPacket & {
@@ -100,7 +101,15 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   return ok({ ok: true });
 }
 
-/** DELETE { userId } — usuń członka (owner/admin; owner nie może usunąć siebie). */
+/** Wyślij zdarzenie na kanał użytkownika (odbierze je ws-server). */
+async function publishTo(userId: string, event: Record<string, unknown>) {
+  try { await redis.publish(`u:${userId}`, JSON.stringify(event)); } catch { /* offline — zobaczy po odświeżeniu */ }
+}
+
+/**
+ * DELETE { userId } — usuń członka (owner/admin) albo opuść grupę (każdy poza ownerem, userId = własne).
+ * Ustawia rekey_needed: do czasu rotacji klucza ws-server nie przyjmuje nowych wiadomości w grupie.
+ */
 export async function DELETE(req: NextRequest, { params }: { params: Promise<{ id: string }> }) {
   const u = await currentUser();
   if (!u) return bad("Niezalogowany.", 401);
@@ -117,31 +126,58 @@ export async function DELETE(req: NextRequest, { params }: { params: Promise<{ i
   }
   const userId = String(body.userId || "").trim();
   if (!userId) return bad("Nieprawidłowe dane.");
+  const leaving = userId === u.id;
 
-  const role = await myRole(conversationId, u.id);
-  if (!role) return bad("Brak dostępu.", 403);
-  if (role !== "owner" && role !== "admin") return bad("Brak uprawnień.", 403);
+  let remaining: string[] = [];
+  const conn = await pool.getConnection();
+  try {
+    await conn.beginTransaction();
+    // Ta sama blokada wiersza co przy rotacji klucza (POST /api/groups/[id]/keys) — usunięcie i rotacja nie przeplatają się.
+    const [convs] = await conn.execute<(RowDataPacket & { type: string })[]>(
+      "SELECT type FROM conversations WHERE id = ? FOR UPDATE",
+      [conversationId],
+    );
+    const [members] = await conn.execute<(MyMemberRow & { user_id: string })[]>(
+      "SELECT user_id, role FROM conversation_members WHERE conversation_id = ?",
+      [conversationId],
+    );
+    const fail = async (message: string, status: number) => {
+      await conn.rollback();
+      return bad(message, status);
+    };
 
-  // Owner nie może usunąć siebie — najpierw musi przekazać własność.
-  if (userId === u.id && role === "owner") {
-    return bad("Właściciel nie może opuścić grupy bez przekazania własności.", 400);
+    const role = members.find((m) => m.user_id === u.id)?.role;
+    if (!role) return await fail("Brak dostępu.", 403);
+    if (convs[0]?.type !== "group") return await fail("To nie jest grupa.", 400);
+    if (!leaving && role !== "owner" && role !== "admin") return await fail("Brak uprawnień.", 403);
+
+    // Owner nie może usunąć siebie — najpierw musi przekazać własność.
+    if (leaving && role === "owner") {
+      return await fail("Właściciel nie może opuścić grupy bez przekazania własności.", 400);
+    }
+
+    const target = members.find((m) => m.user_id === userId);
+    if (!target) return await fail("Nie znaleziono członka.", 404);
+
+    // Admin nie może usunąć ownera ani innego admina (tylko owner może).
+    if (!leaving && role === "admin" && target.role !== "member") return await fail("Brak uprawnień.", 403);
+
+    await conn.execute(
+      "DELETE FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+      [conversationId, userId],
+    );
+    await conn.execute("UPDATE conversations SET rekey_needed = 1 WHERE id = ?", [conversationId]);
+    await conn.commit();
+    remaining = members.map((m) => m.user_id).filter((m) => m !== userId);
+  } catch (e) {
+    await conn.rollback().catch(() => {});
+    throw e;
+  } finally {
+    conn.release();
   }
 
-  const target = await queryOne<MyMemberRow>(
-    "SELECT role FROM conversation_members WHERE conversation_id = ? AND user_id = ? LIMIT 1",
-    [conversationId, userId],
-  );
-  if (!target) return bad("Nie znaleziono członka.", 404);
-
-  // Admin nie może usunąć ownera ani innego admina (tylko owner może).
-  if (role === "admin" && target.role !== "member" && userId !== u.id) {
-    return bad("Brak uprawnień.", 403);
-  }
-
-  await execute(
-    "DELETE FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
-    [conversationId, userId],
-  );
+  await publishTo(userId, { type: "conversation:deleted", conversationId });
+  await Promise.all(remaining.map((m) => publishTo(m, { type: "group:rekey_needed", conversationId })));
 
   // Po usunięciu należy zrotować klucz grupowy (nowa epoka bez usuniętego urządzenia).
   return ok({ ok: true, needsRotate: true });

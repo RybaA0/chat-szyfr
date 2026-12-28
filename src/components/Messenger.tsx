@@ -1,36 +1,71 @@
 "use client";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { LuLock, LuLogOut, LuUserPlus, LuSend, LuShieldCheck, LuTrash2, LuDownload, LuUsers, LuSettings, LuTriangleAlert, LuCheck, LuX, LuArrowLeft, LuMenu, LuMessageSquare, LuPencil, LuCamera, LuCheckCheck, LuClock, LuEllipsisVertical, LuTimer, LuMic, LuPlay, LuPause, LuPlus, LuImage, LuFile, LuAtSign, LuMail, LuHash, LuCalendarPlus, LuSparkles, LuCalendarClock, LuUserRound, LuHand, LuPhone } from "react-icons/lu";
+import { LuLock, LuLogOut, LuUserPlus, LuSend, LuShieldCheck, LuTrash2, LuDownload, LuUsers, LuSettings, LuTriangleAlert, LuCheck, LuX, LuArrowLeft, LuMenu, LuMessageSquare, LuPencil, LuCamera, LuCheckCheck, LuClock, LuEllipsisVertical, LuTimer, LuMic, LuPlay, LuPause, LuPlus, LuImage, LuFile, LuAtSign, LuMail, LuHash, LuCalendarPlus, LuSparkles, LuCalendarClock, LuUserRound, LuHand, LuPhone, LuBan, LuRotateCw } from "react-icons/lu";
 import ThemeToggle from "./ThemeToggle";
 import { getJSON, postJSON } from "@/lib/api";
-import { WsClient } from "@/lib/ws-client";
+import { WsClient, serverClockKnown, serverNow } from "@/lib/ws-client";
 import CallUI, { type CallHandle } from "@/components/CallUI";
 import {
   loadOrCreateDeviceKeys, publicBundle, safetyNumber, getDeviceId, setDeviceId,
   encryptFile, decryptFile, unb64u, generateGroupKey, encryptWithRawKey, decryptWithRawKey, type DeviceKeys,
 } from "@/lib/crypto";
 import { ratchetEncrypt, ratchetDecrypt, pinPeerFingerprint, resetRatchetSession, clearRatchetAndPins } from "@/lib/ratchet";
-import { distributeGroupKey, loadGroupKeys, rotateGroupKey } from "@/lib/groups";
-import { cacheMsg, getCached, clearConvCache } from "@/lib/msgcache";
+import { distributeGroupKey, syncGroupKeys, type GroupKeyState } from "@/lib/groups";
+import {
+  cacheMsg, getCached, deleteCached, setCachedExpiry, purgeExpired, clearConvCache, toMs,
+  setChatPin, unlockChat, changeChatPin, removeChatPin, forgetChatPin, type CachedMsg,
+} from "@/lib/msgcache";
+import { hasLock, isUnlocked, lockChat, lockAllChats, unlockedConvIds, lockedConvIds, dropLock, getCut, pinProblem, PIN_MIN, PIN_MAX } from "@/lib/chatlock";
 
 type Me = { id: string; username: string; displayName: string | null; avatarUrl: string | null };
 type Peer = { id: string; username: string; displayName: string | null; avatarUrl: string | null };
-type Convo = { id: string; type: "direct" | "group"; title?: string | null; avatarUrl?: string | null; other?: Peer; unread?: number; lastMessageAt?: string | null };
+type Convo = { id: string; type: "direct" | "group"; title?: string | null; avatarUrl?: string | null; other?: Peer; unread?: number; lastMessageAt?: string | null; blockedByMe?: boolean; blocked?: boolean };
 type FileMeta = { fileId: string; url: string; name: string; mime: string; size: number; key: string; iv: string; sha256: string; voice?: boolean; duration?: number };
 type Reaction = { emoji: string; userId: string };
 type Receipt = { userId: string; status: string }; // sent | delivered | read
 type TaskPayload = { v?: number; kind: "task"; taskId?: number; title: string; body: string | null; dueAt: string | null; claimable?: boolean; needsAi?: boolean; from?: string };
 type TaskState = "pending" | "accepted" | "superseded" | "done";
 type TaskInfo = { state: TaskState; startedAt: string | null; doneAt: string | null };
-type Msg = { id: number | string; senderId: string; mine: boolean; kind: "text" | "file" | "system"; text?: string; file?: FileMeta; system?: TaskPayload; createdAt: string; pending?: boolean; deleted?: boolean; edited?: boolean; reactions?: Reaction[]; receipts?: Receipt[]; clientId?: string };
+type Msg = { id: number | string; senderId: string; mine: boolean; kind: "text" | "file" | "system"; text?: string; file?: FileMeta; system?: TaskPayload; createdAt: string; pending?: boolean; deleted?: boolean; edited?: boolean; reactions?: Reaction[]; receipts?: Receipt[]; clientId?: string; expiresAt?: string | null; failed?: string };
+type Role = "owner" | "admin" | "member";
+type Member = Peer & { role: Role };
+// Wysłane, a jeszcze niepotwierdzone przez serwer (wiadomości i edycje).
+type Outgoing = {
+  kind: "send" | "edit"; convId: string; group: boolean; obj: Record<string, unknown>; plain: string;
+  cache?: CachedMsg; msg?: Msg; origId?: number; prevText?: string;
+  tries: number; keyRetried: boolean; failed: boolean; needKey: boolean; timer: ReturnType<typeof setTimeout> | null;
+};
 const EMOJIS = ["👍", "❤️", "😂", "😮", "😢", "🙏"];
 const BOT_ID = "szyfrAIbot00000000001"; // konto „Szyfr AI" (nadawca zadań od admina)
-type Active = { convo: Convo; type: "direct" | "group"; peerXPub?: Uint8Array; peerFp?: string; peerUserId?: string; groupKeys?: Map<number, Uint8Array>; epoch?: number; keyChanged?: boolean; bot?: boolean };
+type Active = { convo: Convo; type: "direct" | "group"; peerXPub?: Uint8Array; peerFp?: string; peerUserId?: string; groupKeys?: Map<number, Uint8Array>; epoch?: number; keyChanged?: boolean; bot?: boolean; readOnly?: boolean };
 
 const DISAPPEAR = [
   { v: 0, label: "wył." }, { v: 60, label: "1 min" }, { v: 3600, label: "1 godz." }, { v: 86400, label: "24 godz." }, { v: 604800, label: "7 dni" },
 ];
+
+const PIN_BACKGROUND_MS = 5 * 60_000; // po tylu ms w tle czaty z PIN-em się blokują
+const ACK_TIMEOUT_MS = 30_000;
+const FILE_EXPIRED = "Plik wygasł (pliki są kasowane po 24 h)";
+class FileExpiredError extends Error { constructor() { super(FILE_EXPIRED); } }
+const NO_REKEY = "Skład grupy się zmienił i potrzebny jest nowy klucz. Wyślesz wiadomość, gdy właściciel lub administrator otworzy tę grupę.";
+
+function sendErrorText(code: string): string {
+  switch (code) {
+    case "blocked": return "Nie można pisać w tej rozmowie, bo jest zablokowana.";
+    case "rate_limited": return "Za dużo wiadomości naraz. Odczekaj chwilę i spróbuj ponownie.";
+    case "too_large": return "Wiadomość jest za duża.";
+    case "not_member": return "Nie należysz już do tej rozmowy.";
+    case "forbidden": return "Brak uprawnień do tej operacji.";
+    case "bad_kind": return "Serwer nie przyjmuje takiego rodzaju wiadomości.";
+    case "stale_key": case "rekey_needed": return NO_REKEY;
+    default: return "Serwer nie przyjął wiadomości. Spróbuj ponownie.";
+  }
+}
+const isExpired = (at: string | null | undefined) => { const t = toMs(at); return t !== undefined && t <= serverNow(); };
+// Kasowanie jest nieodwracalne, więc czeka na czas serwera (samo ukrywanie działa od razu).
+function purgeCache() { if (serverClockKnown()) purgeExpired(serverNow()).catch(() => {}); }
+const numId = (v: unknown): number | string => (typeof v === "string" && /^\d+$/.test(v) ? Number(v) : (v as number | string));
 
 export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }) {
   const router = useRouter();
@@ -70,8 +105,16 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
   const [attachOpen, setAttachOpen] = useState(false); // panel załączników (+)
   const [galleryThumbs, setGalleryThumbs] = useState<{ id: string; thumb: string }[]>([]); // ostatnie zdjęcia (tylko apka)
   const [hiddenConvs, setHiddenConvs] = useState<string[]>([]); // „usunięte" lokalnie rozmowy (wracają po nowej wiadomości)
-  const [pinModal, setPinModal] = useState<null | { conv: Convo; mode: "unlock" | "set" }>(null); // PIN do otwarcia czatu
-  const unlockedConvs = useRef<Set<string>>(new Set()); // odblokowane PIN-em w tej sesji
+  const [pinModal, setPinModal] = useState<null | { conv: Convo; mode: PinMode; current?: string }>(null); // PIN do otwarcia czatu
+  const [pinned, setPinned] = useState<string[]>([]); // rozmowy z PIN-em (do ikon i menu)
+  const [invited, setInvited] = useState<string | null>(null); // wysłano ponowne zaproszenie
+  const [members, setMembers] = useState<Member[]>([]); // członkowie otwartej grupy (z rolami)
+  const [membersOpen, setMembersOpen] = useState(false);
+  const [rekeyWait, setRekeyWait] = useState<Record<string, boolean>>({}); // grupy czekające na nowy klucz
+  const outbox = useRef<Map<string, Outgoing>>(new Map()); // clientId → niepotwierdzone wysyłki
+  const groupEpoch = useRef<Map<string, number>>(new Map()); // bieżąca epoka klucza grupy
+  const groupSync = useRef<Map<string, Promise<GroupKeyState>>>(new Map());
+  const viewRef = useRef<string | null>(null); // otwarta rozmowa, ustawiana synchronicznie (odsiewa spóźnione wczytania)
   const [recording, setRecording] = useState(false); // nagrywanie głosówki
   const [recSecs, setRecSecs] = useState(0);
   const mediaRec = useRef<MediaRecorder | null>(null);
@@ -91,6 +134,16 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
   convosRef.current = convos;
   const peerKeyCache = useRef<Map<string, Uint8Array>>(new Map());
   const notifArmed = useRef(false); // powiadomienia systemowe uzbrojone (po wstępnym backlogu)
+
+  // Przełącz widok na rozmowę (albo zamknij ją: null).
+  function showConv(a: Active | null) {
+    const other = viewRef.current !== (a?.convo.id ?? null);
+    viewRef.current = a?.convo.id ?? null;
+    setActive(a);
+    setMsgs([]);
+    // Szkic i edycja nie mogą przejść do innej rozmowy ani zostać na ekranie po zablokowaniu czatu.
+    if (other) { setEditing(null); setInput(""); setShowSafety(false); setMembersOpen(false); }
+  }
 
   // Wyślij „przeczytane" do najnowszej wiadomości rozmowy → znika licznik (też u „Szyfr AI").
   function sendReadUpTo(conversationId: string, list: Msg[]) {
@@ -130,8 +183,11 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
         wsRef.current = ws;
         setWsReady(true); // CallUI może już podpiąć sygnalizację połączeń
         ws.on("message:new", (m) => onIncoming(m));
-        ws.on("message:ack", (m) => setMsgs((prev) => prev.map((x) => (x.clientId === m.clientId ? { ...x, id: m.id, pending: false } : x))));
-        ws.on("message:deleted", (m) => setMsgs((prev) => prev.map((x) => (x.id === m.messageId ? { ...x, deleted: true, text: undefined, file: undefined, reactions: [] } : x))));
+        ws.on("message:ack", (m) => onAck(m));
+        ws.on("message:deleted", (m) => onDeleted(m));
+        ws.on("group:rekey_needed", (m) => { setRekeyWait((p) => ({ ...p, [m.conversationId]: true }));
+          resyncGroup(m.conversationId).catch((e) => logInfo("rekey " + (e?.message || ""))); });
+        ws.on("group:key_rotated", (m) => onKeyRotated(m.conversationId));
         ws.on("typing", (m) => onTyping(m));
         ws.on("message:reaction", (m) => onReaction(m));
         ws.on("message:edited", (m) => onEdited(m));
@@ -141,9 +197,12 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
         ws.on("presence", (m: any) => setPresence((p) => ({ ...p, [m.userId]: { online: !!m.online, lastSeen: m.lastSeen ?? p[m.userId]?.lastSeen ?? null } })));
         ws.on("task:update", (m: any) => { if (m?.taskId != null && m?.state) setTaskStates((s) => { const k = Number(m.taskId); const prev = s[k]; return { ...s, [k]: { state: m.state, startedAt: m.startedAt ?? prev?.startedAt ?? null, doneAt: m.doneAt ?? prev?.doneAt ?? null } }; }); });
         ws.on("open", () => { setConnected(true); setErr(""); logInfo("ws:open"); setTimeout(() => { notifArmed.current = true; }, 2000); });
-        ws.on("close", () => { setConnected(false); notifArmed.current = false; logInfo("ws:close"); });
-        ws.on("error", (e: any) => logInfo("ws:error " + (e?.error || "")));
-        await Promise.all([loadConvos(), loadFriends()]);
+        ws.on("close", (e: any) => { if (e?.code === 4008) setErr("Za dużo otwartych kart lub urządzeń z Szyfrem na tym koncie. Zamknij którąś, aby się połączyć."); setConnected(false); notifArmed.current = false; logInfo("ws:close"); });
+        ws.on("open", () => purgeCache()); // dopiero teraz znamy czas serwera
+        ws.on("open", () => { for (const id of [...outbox.current.keys()]) transmit(id); });
+        ws.on("error", (e: any) => { logInfo("ws:error " + (e?.error || "")); void onSendError(e); });
+        ws.on("unauthorized", () => { lockAllChats(); showConv(null); window.location.assign("/login"); });
+        await Promise.all([loadConvos(), loadFriends(), refreshPins()]);
         ws.connect();
         // Poproś o zgodę na powiadomienia systemowe (gdy strona otwarta w przeglądarce).
         try { if (typeof Notification !== "undefined" && Notification.permission === "default") { const p = Notification.requestPermission(); if (p && typeof (p as unknown as Promise<string>).then === "function") (p as unknown as Promise<string>).catch(() => {}); } } catch { /* ignore */ }
@@ -152,7 +211,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
         setStatus("Błąd inicjalizacji: " + (e instanceof Error ? e.message : "nieznany"));
       }
     })();
-    return () => wsRef.current?.close();
+    return () => { wsRef.current?.close(); lockAllChats(); };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -178,19 +237,54 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
     const j = await getJSON<{ friends?: Peer[]; incoming?: any[]; outgoing?: any[] }>("/api/friends");
     setFriends({ friends: j.friends || [], incoming: j.incoming || [], outgoing: j.outgoing || [] });
     mergePeers(j.friends || []);
+    return j.friends || [];
   }, [mergePeers]);
 
   // --- szyfrowanie zależne od typu rozmowy ---
   async function encryptForActive(a: Active, plaintext: string): Promise<{ ciphertext: string; iv: string; keyEpoch?: number }> {
     if (a.type === "direct") return ratchetEncrypt(a.convo.id, keysRef.current!, a.peerXPub!, plaintext);
-    const raw = a.groupKeys!.get(a.epoch!);
-    if (!raw) throw new Error("Brak klucza grupy dla bieżącej epoki.");
+    return encryptForGroup(a.convo.id, plaintext);
+  }
+  // Zawsze bieżąca epoka (mogła się zmienić od otwarcia rozmowy).
+  async function encryptForGroup(convId: string, plaintext: string): Promise<{ ciphertext: string; iv: string; keyEpoch: number }> {
+    const epoch = groupEpoch.current.get(convId);
+    const raw = epoch !== undefined ? groupKeyMem.current.get(convId)?.get(epoch) : undefined;
+    if (epoch === undefined || !raw) throw new Error("Nie masz jeszcze klucza tej grupy. Poproś właściciela lub administratora, żeby otworzył tę grupę.");
     const e = await encryptWithRawKey(raw, plaintext);
-    return { ciphertext: e.ct, iv: e.iv, keyEpoch: a.epoch };
+    return { ciphertext: e.ct, iv: e.iv, keyEpoch: epoch };
+  }
+
+  // Pobierz bieżące klucze grupy; właściciel/administrator przy okazji rotuje klucz albo dosyła brakujące koperty.
+  function syncGroup(convId: string): Promise<GroupKeyState> {
+    const running = groupSync.current.get(convId);
+    if (running) return running;
+    const job = (async () => {
+      const mem = groupKeyMem.current.get(convId) ?? new Map<number, Uint8Array>();
+      groupKeyMem.current.set(convId, mem);
+      const st = await syncGroupKeys(convId, keysRef.current!, mem);
+      groupEpoch.current.set(convId, st.keyEpoch);
+      setRekeyWait((p) => ({ ...p, [convId]: st.rekeyNeeded }));
+      if (st.rotated || st.filled) wsRef.current?.send({ type: "group:key_rotate", conversationId: convId, keyEpoch: st.keyEpoch });
+      return st;
+    })().finally(() => groupSync.current.delete(convId));
+    groupSync.current.set(convId, job);
+    return job;
+  }
+  // Po zdarzeniu z serwera: trwające pobieranie mogło zacząć się przed zmianą, więc po nim sprawdź jeszcze raz.
+  async function resyncGroup(convId: string): Promise<GroupKeyState> {
+    await groupSync.current.get(convId)?.catch(() => {});
+    return syncGroup(convId);
+  }
+  async function onKeyRotated(convId: string) {
+    try { await resyncGroup(convId); } catch (e) { logInfo("key_rotated " + (e instanceof Error ? e.message : "")); return; }
+    // Wiadomości, które czekały na nowy klucz, wyślij teraz.
+    for (const [id, o] of outbox.current) if (o.convId === convId && o.failed && o.needKey) void retrySend(id);
   }
   async function decryptForActive(a: Active, m: any): Promise<string> {
     if (a.type === "direct") return ratchetDecrypt(a.convo.id, keysRef.current!, a.peerXPub!, { ciphertext: m.ciphertext, iv: m.iv });
-    const raw = a.groupKeys!.get(Number(m.keyEpoch));
+    const epoch = Number(m.keyEpoch);
+    if (!a.groupKeys!.has(epoch)) await syncGroup(a.convo.id); // świeżo zrotowany klucz (mapa jest wspólna)
+    const raw = a.groupKeys!.get(epoch);
     if (!raw) throw new Error("brak klucza epoki");
     return decryptWithRawKey(raw, { ct: m.ciphertext, iv: m.iv });
   }
@@ -212,7 +306,10 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
 
   // Rozwiąż kontekst DM (klucz peera), by odszyfrować wiadomość poza aktywną rozmową.
   // Grupy pomijamy (null) — ich historia jest re-pobieralna z serwera przy otwarciu.
-  async function resolveDirectContext(conversationId: string, peerUserId: string): Promise<Active | null> {
+  // `senderKey`: klucz dołączony przez serwer do wiadomości — zapas, gdy API go nie poda (blokada, brak znajomości, błąd
+  // sieci). Bez niego wiadomość przepadłaby, bo serwer nie dostarcza jej drugi raz.
+  async function resolveDirectContext(conversationId: string, peerUserId: string, senderKey?: string): Promise<Active | null> {
+    const spare: Active | null = senderKey ? { convo: { id: conversationId, type: "direct" }, type: "direct", peerXPub: unb64u(senderKey), peerUserId } : null;
     try {
       let convo = convosRef.current.find((c) => c.id === conversationId);
       if (!convo) {
@@ -220,22 +317,29 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
         convosRef.current = j.conversations || [];
         convo = convosRef.current.find((c) => c.id === conversationId);
       }
-      if (!convo || convo.type !== "direct") return null;
+      if (!convo) return spare;
+      if (convo.type !== "direct") return null;
       let peerXPub = peerKeyCache.current.get(peerUserId);
       if (!peerXPub) {
         const kr = await getJSON<{ devices: { x25519: string }[] }>(`/api/keys/${peerUserId}`);
-        const dev = kr.devices?.[0]; if (!dev) return null;
+        const dev = kr.devices?.[0]; if (!dev) return spare;
         peerXPub = unb64u(dev.x25519); peerKeyCache.current.set(peerUserId, peerXPub);
       }
       return { convo, type: "direct", peerXPub, peerUserId };
-    } catch { return null; }
+    } catch { return spare; }
   }
 
   // --- odbiór ---
   const onIncoming = useCallback(async (m: any) => {
     const a = activeRef.current;
-    const id = typeof m.id === "string" && /^\d+$/.test(m.id) ? Number(m.id) : m.id;
+    const id = numId(m.id);
     const mine = m.senderId === me.id;
+    // „System" (zadania) wolno wysyłać tylko botowi — podróbkę potwierdzamy i pomijamy.
+    if (m.contentKind === "system" && m.senderId !== BOT_ID) {
+      if (!mine && typeof id === "number") wsRef.current?.send({ type: "message:delivered", conversationId: m.conversationId, messageId: id });
+      return;
+    }
+    const expiresAt: string | null = m.expiresAt ?? null;
     const activeMatch = !!a && m.conversationId === a.convo.id;
     // „Usunięty" lokalnie czat wraca, gdy przyjdzie nowa wiadomość.
     try { const raw = localStorage.getItem("szyfr_hidden_convs"); if (raw) { const hid = JSON.parse(raw); if (Array.isArray(hid) && hid.includes(m.conversationId)) { const nx = hid.filter((x: string) => x !== m.conversationId); localStorage.setItem("szyfr_hidden_convs", JSON.stringify(nx)); setHiddenConvs(nx); } } } catch { /* ignore */ }
@@ -243,7 +347,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
     // Wiadomość systemowa (zadanie od „Szyfr AI") — jawny JSON, bez odszyfrowywania.
     const isSystem = m.contentKind === "system";
     // Kontekst do odszyfrowania: aktywna rozmowa, albo (dla DM) rozwiązany w tle.
-    const ctx: Active | null = isSystem ? null : (activeMatch ? a : (!m.deletedForAll && !mine && m.senderId !== BOT_ID ? await resolveDirectContext(m.conversationId, m.senderId) : null));
+    const ctx: Active | null = isSystem ? null : (activeMatch && (a!.type === "group" || a!.peerXPub) ? a : (!m.deletedForAll && !mine && m.senderId !== BOT_ID ? await resolveDirectContext(m.conversationId, m.senderId, m.senderKey) : null));
 
     let msg: Msg | null = null;
     if (m.deletedForAll) msg = { id, senderId: m.senderId, mine, kind: "text", createdAt: m.createdAt, deleted: true };
@@ -255,9 +359,10 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
       try {
         const plain = await decryptForActive(ctx, m);
         msg = m.contentKind === "file"
-          ? { id, senderId: m.senderId, mine, kind: "file", file: JSON.parse(plain), createdAt: m.createdAt }
-          : { id, senderId: m.senderId, mine, kind: "text", text: plain, createdAt: m.createdAt };
-        if (ctx.type === "direct") await cacheMsg(m.conversationId, id, { kind: msg.kind as "text" | "file", text: msg.text, file: msg.file });
+          ? { id, senderId: m.senderId, mine, kind: "file", file: JSON.parse(plain), createdAt: m.createdAt, expiresAt }
+          : { id, senderId: m.senderId, mine, kind: "text", text: plain, createdAt: m.createdAt, expiresAt };
+        if (isExpired(expiresAt)) msg = null; // wygasła w drodze
+        else if (ctx.type === "direct") await cacheMsg(m.conversationId, id, { kind: msg.kind as "text" | "file", text: msg.text, file: msg.file }, expiresAt);
       } catch (e) {
         // Samonaprawa DM: rozjechana sesja → zresetuj, by kolejna wiadomość odtworzyła ją od zera.
         if (ctx.type === "direct") { try { await resetRatchetSession(m.conversationId); } catch { /* ignore */ } }
@@ -275,13 +380,15 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
       const senderName = peerInfo(m.senderId).name;
       const who = conv?.type === "group" && conv.title ? `${conv.title} · ${senderName}` : senderName;
       let preview = "Nowa wiadomość";
-      if (isSystem && msg?.system) preview = msg.system.claimable ? `Nowe zlecenie: ${msg.system.title}` : `Nowe zadanie: ${msg.system.title}`;
+      const secret = await hasLock(m.conversationId).catch(() => true); // czat z PIN-em: bez treści
+      if (secret) { /* zostaje ogólny tekst */ }
+      else if (isSystem && msg?.system) preview = msg.system.claimable ? `Nowe zlecenie: ${msg.system.title}` : `Nowe zadanie: ${msg.system.title}`;
       else if (msg?.kind === "text" && msg.text) preview = msg.text;
       else if (msg?.kind === "file" && msg.file) { const mime = msg.file.mime || ""; preview = msg.file.voice || mime.startsWith("audio/") ? "Wiadomość głosowa" : mime.startsWith("image/") ? "Zdjęcie" : "Załącznik"; }
       notify(m.conversationId, `${who}: ${preview}`.slice(0, 160));
     }
 
-    if (activeMatch) {
+    if (viewRef.current === m.conversationId) {
       if (msg) setMsgs((prev) => (prev.some((x) => x.id === id) ? prev : [...prev, msg!]));
       // Odczyt (2 niebieskie): tylko gdy rozmowa otwarta.
       if (!mine && typeof id === "number") wsRef.current?.send({ type: "message:read", conversationId: m.conversationId, messageId: id });
@@ -334,12 +441,29 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
   // Rozmowa usunięta u wszystkich (przez kogokolwiek) → usuń lokalnie.
   const onConvDeleted = useCallback((m: any) => {
     const cid: string = m.conversationId;
-    clearConvCache(cid).catch(() => {});
-    setConvos((prev) => prev.filter((c) => c.id !== cid));
+    forgetConvLocally(cid);
     try { const raw = localStorage.getItem("szyfr_hidden_convs"); if (raw) { const hid = JSON.parse(raw); if (Array.isArray(hid) && hid.includes(cid)) { const nx = hid.filter((x: string) => x !== cid); localStorage.setItem("szyfr_hidden_convs", JSON.stringify(nx)); setHiddenConvs(nx); } } } catch { /* ignore */ }
-    localStorage.removeItem(`szyfr_pin_${cid}`); localStorage.removeItem(`szyfr_expire_${cid}`);
-    if (activeRef.current?.convo.id === cid) { setActive(null); setMsgs([]); }
+    if (viewRef.current === cid) { showConv(null); setStatus("Ta rozmowa została usunięta albo nie należysz już do tej grupy."); }
   }, []);
+
+  // Zatrzyj lokalne ślady rozmowy, której już nie ma.
+  function forgetConvLocally(cid: string) {
+    clearConvCache(cid).catch(() => {});
+    dropLock(cid).then(refreshPins).catch(() => {});
+    localStorage.removeItem(`szyfr_expire_${cid}`);
+    groupKeyMem.current.delete(cid); groupEpoch.current.delete(cid);
+    for (const [id, o] of outbox.current) if (o.convId === cid) { if (o.timer) clearTimeout(o.timer); outbox.current.delete(id); }
+    setConvos((prev) => prev.filter((c) => c.id !== cid));
+  }
+
+  // Usunięta przez autora albo wygasła (serwer skasował) — znika też z lokalnego cache, w każdej rozmowie.
+  function onDeleted(m: any) {
+    const id = numId(m.messageId);
+    deleteCached(m.conversationId, id).catch(() => {});
+    if (viewRef.current !== m.conversationId) return;
+    setMsgs((prev) => m.expired ? prev.filter((x) => x.id !== id)
+      : prev.map((x) => (x.id === id ? { ...x, deleted: true, text: undefined, file: undefined, reactions: [] } : x)));
+  }
 
   // Grupa zmieniona (nazwa/zdjęcie) → zaktualizuj lokalnie.
   const onConvUpdated = useCallback((m: any) => {
@@ -363,12 +487,15 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
 
   // --- edycja ---
   const onEdited = useCallback(async (m: any) => {
+    if (m.senderId === me.id) { // serwer przyjął moją edycję
+      for (const [id, o] of outbox.current) if (o.kind === "edit" && o.origId === numId(m.editedMessageId)) { if (o.timer) clearTimeout(o.timer); outbox.current.delete(id); break; }
+    }
     const a = activeRef.current;
     if (!a || m.conversationId !== a.convo.id) return;
-    const origId = typeof m.editedMessageId === "string" && /^\d+$/.test(m.editedMessageId) ? Number(m.editedMessageId) : m.editedMessageId;
+    const origId = numId(m.editedMessageId);
     if (m.senderId === me.id) { setMsgs((prev) => prev.map((x) => (x.id === origId ? { ...x, edited: true } : x))); return; }
     try {
-      const text = await decryptForActive(a, m);
+      const text = await decryptForActive(a, a.type === "group" && m.keyEpoch == null ? { ...m, keyEpoch: groupEpoch.current.get(a.convo.id) } : m);
       if (a.type === "direct") await cacheMsg(a.convo.id, origId, { kind: "text", text });
       setMsgs((prev) => prev.map((x) => (x.id === origId ? { ...x, text, kind: "text", edited: true } : x)));
     } catch { /* ignore */ }
@@ -381,7 +508,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
 
   // Wyślij sygnał „pisze…" (throttle ~3s).
   function sendTyping() {
-    if (!active) return;
+    if (!active || activeBlocked) return;
     const now = Date.now();
     if (now - typingSentRef.current > 2500) { typingSentRef.current = now; wsRef.current?.send({ type: "typing", conversationId: active.convo.id, on: true }); }
   }
@@ -390,6 +517,15 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
   async function openDirect(peer: Peer) {
     try {
       setStatus("");
+      // Czat już istnieje, ale jest zablokowany albo nie jesteśmy znajomymi → tylko podgląd historii.
+      const known = convosRef.current.find((c) => c.type === "direct" && c.other?.id === peer.id);
+      if (known && (known.blocked || !(await loadFriends()).some((f) => f.id === peer.id))) {
+        setExpire(loadExpire(known.id));
+        showConv({ convo: known, type: "direct", peerUserId: peer.id, peerXPub: peerKeyCache.current.get(peer.id), readOnly: true });
+        setMemberIds([peer.id]);
+        await loadDirectHistory(known.id);
+        return;
+      }
       const { conversation } = await postJSON<{ conversation: Convo & { other: Peer } }>("/api/conversations/direct", { userId: peer.id });
       const keysResp = await getJSON<{ devices: { x25519: string; ed25519: string; fingerprint: string }[] }>(`/api/keys/${peer.id}`);
       const dev = keysResp.devices?.[0];
@@ -400,7 +536,9 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
       const myFp = keysRef.current!.fingerprint;
       const peerFp = await sha256hexStr([myFp, dev.fingerprint].sort().join(""));
       const a: Active = { convo: { ...conversation, other: peer }, type: "direct", peerXPub, peerFp, peerUserId: peer.id, keyChanged: pin.changed };
-      setActive(a);
+      peerKeyCache.current.set(peer.id, peerXPub);
+      setExpire(loadExpire(conversation.id));
+      showConv(a);
       setMemberIds([peer.id]);
       mergePeers([peer]);
       await loadDirectHistory(conversation.id);
@@ -412,23 +550,54 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
   async function openGroup(c: Convo) {
     try {
       setStatus("");
-      const fetched = await loadGroupKeys(c.id, keysRef.current!);
-      const mem = groupKeyMem.current.get(c.id) || new Map<number, Uint8Array>();
-      const keys = new Map<number, Uint8Array>([...fetched, ...mem]);
-      const epoch = keys.size ? Math.max(...keys.keys()) : 1;
-      const a: Active = { convo: c, type: "group", groupKeys: keys, epoch };
-      setActive(a);
+      const st = await syncGroup(c.id);
+      const a: Active = { convo: c, type: "group", groupKeys: st.keys, epoch: st.keyEpoch };
+      setExpire(loadExpire(c.id));
+      showConv(a);
       // Pobierz członków (avatary/nicki nadawców w grupie + lista do ptaszków).
-      getJSON<{ members?: { id: string; username: string; displayName: string | null; avatarUrl: string | null }[] }>(`/api/conversations/${c.id}/members`)
-        .then((mj) => { mergePeers(mj.members || []); setMemberIds((mj.members || []).map((x) => x.id).filter((x) => x !== me.id)); }).catch(() => {});
+      setMembers([]); setMemberIds([]);
+      loadMembers(c.id).catch(() => {});
       await loadGroupHistory(c.id, a);
     } catch (e) {
       reportErr("otwieranie grupy", e);
     }
   }
 
+  async function loadMembers(convId: string) {
+    const list = (await getJSON<{ members?: Member[] }>(`/api/conversations/${convId}/members`)).members || [];
+    mergePeers(list);
+    if (viewRef.current !== convId) return;
+    setMembers(list);
+    setMemberIds(list.map((x) => x.id).filter((x) => x !== me.id));
+  }
+
+  // Usuń kogoś z grupy albo (własne id) opuść ją. Po usunięciu od razu zmieniamy klucz.
+  async function removeMember(c: Convo, userId: string): Promise<void> {
+    const r = await fetch(`/api/conversations/${c.id}/members`, { method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ userId }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    if (userId === me.id) { onConvDeleted({ conversationId: c.id }); setStatus("Opuszczono grupę."); return; }
+    await loadMembers(c.id).catch(() => {});
+    try { await syncGroup(c.id); }
+    catch (e) { reportErr("zmiana klucza grupy (ponowi się przy otwarciu grupy)", e); }
+  }
+
+  async function setBlocked(c: Convo, on: boolean) {
+    const peer = c.other; if (!peer) return;
+    setConvMenuOpen(false);
+    if (on && !confirm(`Zablokować ${peer.displayName || "@" + peer.username}? Nie będziecie mogli do siebie pisać ani dzwonić, a znajomość zostanie usunięta.`)) return;
+    try {
+      await postJSON(on ? "/api/friends/block" : "/api/friends/unblock", { userId: peer.id });
+      await Promise.all([loadConvos(), loadFriends()]);
+      if (viewRef.current === c.id) { setEditing(null); setInput(""); setActive((a) => (a ? { ...a, readOnly: true } : a)); } // blokada usuwa znajomość
+    } catch (e) { reportErr(on ? "blokowanie" : "odblokowanie", e); }
+  }
+  async function inviteAgain(peer: Peer) {
+    try { await postJSON("/api/friends/request", { to: peer.username, by: "username" }); setInvited(peer.id); }
+    catch (e) { reportErr("zaproszenie", e); }
+  }
+
   function reallyOpenConvo(c: Convo) {
-    setExpire(loadExpire(c.id));
     if (c.type === "group") openGroup(c);
     else if (c.other?.id === BOT_ID) openBot(c);
     else if (c.other) openDirect(c.other);
@@ -439,7 +608,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
     try {
       setStatus("");
       const a: Active = { convo: c, type: "direct", bot: true, peerUserId: BOT_ID };
-      setActive(a);
+      showConv(a);
       setMemberIds([]);
       if (c.other) mergePeers([c.other]);
       await loadBotHistory(c.id);
@@ -453,10 +622,11 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
     const out: Msg[] = [];
     for (const m of j.messages || []) {
       const id = typeof m.id === "string" && /^\d+$/.test(m.id) ? Number(m.id) : m.id;
-      if (m.contentKind !== "system") continue;
+      if (m.contentKind !== "system" || m.senderId !== BOT_ID) continue;
       const payload = parseSystemPayload(m.ciphertext);
       if (payload) out.push({ id, senderId: m.senderId, mine: false, kind: "system", system: payload, createdAt: m.createdAt });
     }
+    if (viewRef.current !== conversationId) return;
     setMsgs(out);
     setConvos((prev) => prev.map((c) => (c.id === conversationId ? { ...c, unread: 0 } : c)));
     sendReadUpTo(conversationId, out);
@@ -492,9 +662,11 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
     try { await postJSON("/api/tasks/checkin", { taskId, note: note || undefined }); }
     catch (e) { reportErr("potwierdzenie obecności", e); }
   }
-  function openConvo(c: Convo) {
-    if (hasPin(c.id) && !unlockedConvs.current.has(c.id)) { setPinModal({ conv: c, mode: "unlock" }); return; }
-    reallyOpenConvo(c);
+  async function openConvo(c: Convo) {
+    try {
+      if (!isUnlocked(c.id) && (await hasLock(c.id))) { setPinModal({ conv: c, mode: "unlock" }); return; }
+      reallyOpenConvo(c);
+    } catch (e) { setStatus("Nie udało się sprawdzić blokady czatu."); reportErr("sprawdzanie PIN-u", e); }
   }
 
   // Zbuduj mapę edycji (origId → true), pomijając wiersze edycji w liście.
@@ -508,50 +680,87 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
 
   async function loadDirectHistory(conversationId: string) {
     const j = await getJSON<{ messages: any[] }>(`/api/conversations/${conversationId}/messages`);
+    const cut = await getCut(conversationId);
     const edited = editedSet(j.messages || []);
     const out: Msg[] = [];
     for (const m of j.messages || []) {
       if (m.editedMessageId != null) continue; // wiersz edycji — tekst mamy w cache pod oryginałem
-      const id = typeof m.id === "string" && /^\d+$/.test(m.id) ? Number(m.id) : m.id;
+      const id = numId(m.id);
       const mine = m.senderId === me.id;
       const isEdited = edited.has(String(id));
-      if (m.deletedForAll) { out.push({ id, senderId: m.senderId, mine, kind: "text", createdAt: m.createdAt, deleted: true }); continue; }
+      if (Number(id) <= cut || m.contentKind === "system") continue; // ukryte po „Zapomniałem PIN" / podrobione zadanie
+      if (isExpired(m.expiresAt)) { if (serverClockKnown()) await deleteCached(conversationId, id); continue; }
+      if (m.deletedForAll) { await deleteCached(conversationId, id); out.push({ id, senderId: m.senderId, mine, kind: "text", createdAt: m.createdAt, deleted: true }); continue; }
       const cached = await getCached(conversationId, id);
-      if (cached) out.push({ id, senderId: m.senderId, mine, kind: cached.kind, text: cached.text, file: cached.file as FileMeta, createdAt: m.createdAt, edited: isEdited, reactions: reactionsOf(m), receipts: receiptsOf(m) });
-      else out.push({ id, senderId: m.senderId, mine, kind: "text", text: "[niedostępne na tym urządzeniu]", createdAt: m.createdAt, edited: isEdited, reactions: reactionsOf(m), receipts: receiptsOf(m) });
+      if (cached && m.expiresAt) await setCachedExpiry(conversationId, id, m.expiresAt);
+      if (cached) out.push({ id, senderId: m.senderId, mine, kind: cached.kind, text: cached.text, file: cached.file as FileMeta, createdAt: m.createdAt, expiresAt: m.expiresAt, edited: isEdited, reactions: reactionsOf(m), receipts: receiptsOf(m) });
+      else out.push({ id, senderId: m.senderId, mine, kind: "text", text: "[niedostępne na tym urządzeniu]", createdAt: m.createdAt, expiresAt: m.expiresAt, edited: isEdited, reactions: reactionsOf(m), receipts: receiptsOf(m) });
     }
-    setMsgs(out);
+    if (viewRef.current !== conversationId) return; // w międzyczasie otwarto inną rozmowę albo ją zablokowano
+    setMsgs([...out, ...unconfirmed(conversationId)]);
     setConvos((prev) => prev.map((c) => (c.id === conversationId ? { ...c, unread: 0 } : c)));
-    sendReadUpTo(conversationId, out);
+    if (!convosRef.current.find((c) => c.id === conversationId)?.blocked) sendReadUpTo(conversationId, out);
   }
 
   async function loadGroupHistory(conversationId: string, a: Active) {
     const j = await getJSON<{ messages: any[] }>(`/api/conversations/${conversationId}/messages`);
+    const cut = await getCut(conversationId);
     const edits = new Map<string, any>();
     for (const m of j.messages || []) if (m.editedMessageId != null) edits.set(String(m.editedMessageId), m);
     const out: Msg[] = [];
     for (const m of j.messages || []) {
       if (m.editedMessageId != null) continue;
-      const id = typeof m.id === "string" && /^\d+$/.test(m.id) ? Number(m.id) : m.id;
+      const id = numId(m.id);
       const mine = m.senderId === me.id;
+      if (Number(id) <= cut || m.contentKind === "system" || isExpired(m.expiresAt)) continue;
       if (m.deletedForAll) { out.push({ id, senderId: m.senderId, mine, kind: "text", createdAt: m.createdAt, deleted: true }); continue; }
       const editRow = edits.get(String(id));
       try {
         const src = editRow || m; // jeśli edytowano — pokaż treść edycji
         const plain = await decryptForActive(a, src);
         out.push(m.contentKind === "file" && !editRow
-          ? { id, senderId: m.senderId, mine, kind: "file", file: JSON.parse(plain), createdAt: m.createdAt, reactions: reactionsOf(m), receipts: receiptsOf(m) }
-          : { id, senderId: m.senderId, mine, kind: "text", text: plain, createdAt: m.createdAt, edited: !!editRow, reactions: reactionsOf(m), receipts: receiptsOf(m) });
+          ? { id, senderId: m.senderId, mine, kind: "file", file: JSON.parse(plain), createdAt: m.createdAt, expiresAt: m.expiresAt, reactions: reactionsOf(m), receipts: receiptsOf(m) }
+          : { id, senderId: m.senderId, mine, kind: "text", text: plain, createdAt: m.createdAt, expiresAt: m.expiresAt, edited: !!editRow, reactions: reactionsOf(m), receipts: receiptsOf(m) });
       } catch {
-        out.push({ id, senderId: m.senderId, mine, kind: "text", text: "[brak klucza do tej wiadomości]", createdAt: m.createdAt, reactions: reactionsOf(m), receipts: receiptsOf(m) });
+        out.push({ id, senderId: m.senderId, mine, kind: "text", text: "[brak klucza do tej wiadomości]", createdAt: m.createdAt, expiresAt: m.expiresAt, reactions: reactionsOf(m), receipts: receiptsOf(m) });
       }
     }
-    setMsgs(out);
+    if (viewRef.current !== conversationId) return; // w międzyczasie otwarto inną rozmowę albo ją zablokowano
+    setMsgs([...out, ...unconfirmed(conversationId)]);
     setConvos((prev) => prev.map((c) => (c.id === conversationId ? { ...c, unread: 0 } : c)));
-    sendReadUpTo(conversationId, out);
+    if (!convosRef.current.find((c) => c.id === conversationId)?.blocked) sendReadUpTo(conversationId, out);
   }
 
   useEffect(() => { scrollRef.current?.scrollTo(0, scrollRef.current.scrollHeight); }, [msgs]);
+
+  // Znikające wiadomości: schowaj dokładnie w chwili wygaśnięcia i skasuj z cache (także w innych czatach).
+  useEffect(() => {
+    const next = Math.min(...msgs.map((m) => toMs(m.expiresAt) ?? Infinity));
+    if (next === Infinity) return;
+    const t = setTimeout(() => {
+      setMsgs((prev) => prev.filter((m) => !isExpired(m.expiresAt)));
+      purgeCache();
+    }, Math.min(Math.max(0, next - serverNow()) + 20, 3600_000));
+    return () => clearTimeout(t);
+  }, [msgs]);
+
+  // Czaty z PIN-em blokują się po 5 min w tle (sprawdzane też przy powrocie, bo w tle zegary bywają wstrzymane).
+  useEffect(() => {
+    let hiddenAt = document.visibilityState === "hidden" ? Date.now() : 0;
+    const check = () => {
+      if (!hiddenAt || Date.now() - hiddenAt < PIN_BACKGROUND_MS) return;
+      for (const id of unlockedConvIds()) if (!callRef.current?.inCall(id)) lockNow(id); // trwa rozmowa głosowa → nie zamykaj
+    };
+    const onVis = () => {
+      check();
+      hiddenAt = document.visibilityState === "hidden" ? hiddenAt || Date.now() : 0;
+      if (!hiddenAt) setMsgs((prev) => (prev.some((m) => isExpired(m.expiresAt)) ? prev.filter((m) => !isExpired(m.expiresAt)) : prev));
+    };
+    const t = setInterval(() => { check(); purgeCache(); }, 15_000);
+    document.addEventListener("visibilitychange", onVis);
+    return () => { clearInterval(t); document.removeEventListener("visibilitychange", onVis); };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   useEffect(() => { setHiddenConvs(loadHidden()); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Pobierz obecność (online / ostatnio) dla rozmówców i znajomych; odśwież gdy listy się zmienią.
@@ -565,10 +774,136 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
     refreshPresence(ids);
   }, [convos, friends, refreshPresence]);
 
-  // --- wysyłka ---
+  // --- wysyłka: skrzynka nadawcza (każda wiadomość kończy jako wysłana albo „nie wysłano") ---
+  function unconfirmed(convId: string): Msg[] {
+    return [...outbox.current.values()].filter((o) => o.convId === convId && o.msg).map((o) => o.msg!);
+  }
+  function patchOut(clientId: string, patch: Partial<Msg>) {
+    const o = outbox.current.get(clientId);
+    if (o?.msg) o.msg = { ...o.msg, ...patch };
+    setMsgs((prev) => prev.map((x) => (x.clientId === clientId ? { ...x, ...patch } : x)));
+  }
+  function enqueue(clientId: string, o: Omit<Outgoing, "tries" | "keyRetried" | "failed" | "needKey" | "timer">) {
+    outbox.current.set(clientId, { ...o, tries: 0, keyRetried: false, failed: false, needKey: false, timer: null });
+    transmit(clientId);
+  }
+  // Wyślij teraz; bez połączenia czeka na zdarzenie „open". Powtórka jest bezpieczna (serwer rozpoznaje clientId).
+  function transmit(clientId: string) {
+    const o = outbox.current.get(clientId);
+    if (!o || o.failed) return;
+    if (o.timer) { clearTimeout(o.timer); o.timer = null; }
+    if (!wsRef.current?.sendNow(o.obj)) return;
+    o.timer = setTimeout(() => {
+      o.timer = null;
+      if (++o.tries < 2) transmit(clientId);
+      else if (o.kind === "edit") { outbox.current.delete(clientId); setErr("Serwer nie potwierdził edycji. Otwórz rozmowę ponownie i sprawdź treść."); }
+      else failSend(clientId, "Serwer nie potwierdził wiadomości.");
+    }, ACK_TIMEOUT_MS);
+  }
+  function failSend(clientId: string, text: string, needKey = false) {
+    const o = outbox.current.get(clientId);
+    if (!o) return;
+    if (o.timer) { clearTimeout(o.timer); o.timer = null; }
+    if (viewRef.current === o.convId) setErr(text);
+    if (o.kind === "edit") { // cofnij pokazaną zmianę
+      outbox.current.delete(clientId);
+      if (!o.group && o.prevText !== undefined) cacheMsg(o.convId, o.origId!, { kind: "text", text: o.prevText }).catch(() => {});
+      if (viewRef.current === o.convId) setMsgs((prev) => prev.map((x) => (x.id === o.origId ? { ...x, text: o.prevText } : x)));
+      return;
+    }
+    o.failed = true; o.needKey = needKey;
+    patchOut(clientId, { pending: false, failed: text });
+  }
+  async function retrySend(clientId: string) {
+    const o = outbox.current.get(clientId);
+    if (!o) return;
+    o.failed = false; o.needKey = false; o.tries = 0; o.keyRetried = false;
+    setErr("");
+    patchOut(clientId, { pending: true, failed: undefined });
+    try {
+      if (o.group) Object.assign(o.obj, await encryptForGroup(o.convId, o.plain));
+      transmit(clientId);
+    } catch (e) { failSend(clientId, e instanceof Error ? e.message : "Nie udało się wysłać.", true); }
+  }
+  function discardSend(clientId: string) {
+    const o = outbox.current.get(clientId);
+    if (o?.timer) clearTimeout(o.timer);
+    outbox.current.delete(clientId);
+    setMsgs((prev) => prev.filter((x) => x.clientId !== clientId));
+  }
+
+  async function onAck(m: any) {
+    const o = outbox.current.get(m.clientId);
+    if (o?.timer) clearTimeout(o.timer);
+    outbox.current.delete(m.clientId);
+    const id = numId(m.id);
+    const secs = Number(o?.obj.expiresSeconds) || 0;
+    const expiresAt: string | null = m.expiresAt ?? (secs > 0 ? new Date(serverNow() + secs * 1000).toISOString() : null);
+    setMsgs((prev) => prev
+      .filter((x) => x.id !== id || x.clientId === m.clientId || !prev.some((y) => y.clientId === m.clientId)) // ta sama wiadomość wczytana z historii
+      .map((x) => (x.clientId === m.clientId ? { ...x, id, pending: false, failed: undefined, expiresAt } : x)));
+    // Plaintext trafia do cache dopiero teraz, bo znamy prawdziwe id.
+    if (o && !o.group && o.cache && !isExpired(expiresAt)) {
+      try { await cacheMsg(o.convId, id, o.cache, expiresAt); } catch (e) { reportErr("zapis wiadomości na urządzeniu", e); }
+    }
+  }
+
+  async function onSendError(m: any) {
+    const code = String(m?.error || "");
+    const o = m?.clientId ? outbox.current.get(m.clientId) : undefined;
+    if (!o) { // zdarzenia bez clientId (reakcje, potwierdzenia, usuwanie)
+      if (code === "forbidden") { setErr(sendErrorText(code)); loadConvos().catch(() => {}); }
+      if (code === "blocked") loadConvos().catch(() => {});
+      if (code === "rate_limited") {
+        // Usunięcie musi dojść (u nadawcy wiadomość już zniknęła). O innych działaniach mówimy wprost, a „pisze…” pomijamy.
+        if (m.event === "message:delete" && m.messageId != null) {
+          setTimeout(() => wsRef.current?.send({ type: "message:delete", conversationId: m.conversationId, messageId: m.messageId, forAll: true }), 10_500);
+        } else if (m.event !== "typing" && m.event !== "message:delivered") setErr("Za dużo działań naraz — ostatnia zmiana nie została zapisana. Powtórz ją za chwilę.");
+      }
+      return;
+    }
+    const clientId: string = m.clientId;
+    if (o.timer) { clearTimeout(o.timer); o.timer = null; }
+    if (code === "rate_limited" && o.tries < 3) {
+      o.tries++;
+      o.timer = setTimeout(() => transmit(clientId), 10_500 * o.tries);
+      return;
+    }
+    if ((code === "stale_key" || code === "rekey_needed") && o.group) {
+      if (!o.keyRetried) {
+        o.keyRetried = true;
+        try {
+          const st = await syncGroup(o.convId);
+          if (!st.rekeyNeeded) {
+            Object.assign(o.obj, await encryptForGroup(o.convId, o.plain));
+            transmit(clientId);
+            return;
+          }
+        } catch (e) { logInfo("resend " + (e instanceof Error ? e.message : "")); }
+      }
+      failSend(clientId, NO_REKEY, true);
+      return;
+    }
+    failSend(clientId, sendErrorText(code));
+    if (code === "blocked") loadConvos().catch(() => {});
+  }
+
+  // Zaszyfruj, pokaż lokalnie i wyślij wiadomość do rozmowy `a`.
+  async function sendMessage(a: Active, content: CachedMsg, expiresSeconds: number) {
+    const clientId = crypto.randomUUID();
+    const plain = content.kind === "file" ? JSON.stringify(content.file) : content.text!;
+    const w = await encryptForActive(a, plain);
+    const msg: Msg = { id: clientId, clientId, senderId: me.id, mine: true, kind: content.kind, text: content.text, file: content.file as FileMeta | undefined, createdAt: new Date().toISOString(), pending: true };
+    if (viewRef.current === a.convo.id) setMsgs((prev) => [...prev, msg]);
+    enqueue(clientId, {
+      kind: "send", convId: a.convo.id, group: a.type === "group", plain, cache: content, msg,
+      obj: { type: "message:send", clientId, conversationId: a.convo.id, ciphertext: w.ciphertext, iv: w.iv, contentKind: content.kind, keyEpoch: w.keyEpoch ?? 1, expiresSeconds },
+    });
+  }
+
   async function sendText() {
     const a = active; const text = input.trim();
-    if (!a || !text) return;
+    if (!a || !text || activeBlocked || a.readOnly) return;
     setErr("");
     // polecenie /zeus (pytanie do Zeusa albo /zeus godziny) — nie jest zwykłą wiadomością ani edycją
     if (!editing && /^\/zeus\b/i.test(text)) { setInput(""); void handleZeus(a, text); return; }
@@ -579,20 +914,18 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
         const w = await encryptForActive(a, text);
         if (a.type === "direct") await cacheMsg(a.convo.id, target.id, { kind: "text", text });
         setMsgs((prev) => prev.map((x) => (x.id === target.id ? { ...x, text, edited: true } : x)));
-        wsRef.current?.send({ type: "message:edit", clientId: crypto.randomUUID(), conversationId: a.convo.id, editedMessageId: target.id, ciphertext: w.ciphertext, iv: w.iv });
+        const clientId = crypto.randomUUID();
+        enqueue(clientId, {
+          kind: "edit", convId: a.convo.id, group: a.type === "group", plain: text, origId: Number(target.id), prevText: target.text,
+          obj: { type: "message:edit", clientId, conversationId: a.convo.id, editedMessageId: target.id, ciphertext: w.ciphertext, iv: w.iv, keyEpoch: w.keyEpoch ?? 1 },
+        });
       } catch (e) { reportErr("edycja", e); }
       return;
     }
     setInput("");
     try {
-      const clientId = crypto.randomUUID();
-      const w = await encryptForActive(a, text);
-      const local: Msg = { id: clientId, clientId, senderId: me.id, mine: true, kind: "text", text, createdAt: new Date().toISOString(), pending: true };
-      setMsgs((prev) => [...prev, local]);
-      if (a.type === "direct") cacheMsgOnAck(a.convo.id, clientId, { kind: "text", text });
-      logInfo(`send attempt conv=${a.convo.id} type=${a.type} connected=${connected} peerXPub=${a.peerXPub ? a.peerXPub.length : "none"}`);
       if (!connected) setErr("Brak połączenia z serwerem — wiadomość wyśle się po ponownym połączeniu.");
-      wsRef.current?.send({ type: "message:send", clientId, conversationId: a.convo.id, ciphertext: w.ciphertext, iv: w.iv, contentKind: "text", keyEpoch: w.keyEpoch ?? 1, expiresSeconds: expire });
+      await sendMessage(a, { kind: "text", text }, expire);
       wsRef.current?.send({ type: "typing", conversationId: a.convo.id, on: false });
     } catch (e) { reportErr("wysyłka", e); }
   }
@@ -601,14 +934,9 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
   // Działa dla aktywnej rozmowy (mamy jej klucze) — podczas połączenia to zwykle ta sama rozmowa.
   async function sendToConv(convId: string, text: string): Promise<boolean> {
     const a = active;
-    if (!a || a.convo.id !== convId || !text.trim()) return false;
+    if (!a || a.convo.id !== convId || !text.trim() || a.readOnly) return false;
     try {
-      const clientId = crypto.randomUUID();
-      const w = await encryptForActive(a, text);
-      const local: Msg = { id: clientId, clientId, senderId: me.id, mine: true, kind: "text", text, createdAt: new Date().toISOString(), pending: true };
-      setMsgs((prev) => [...prev, local]);
-      if (a.type === "direct") cacheMsgOnAck(a.convo.id, clientId, { kind: "text", text });
-      wsRef.current?.send({ type: "message:send", clientId, conversationId: a.convo.id, ciphertext: w.ciphertext, iv: w.iv, contentKind: "text", keyEpoch: w.keyEpoch ?? 1, expiresSeconds: 0 });
+      await sendMessage(a, { kind: "text", text }, loadExpire(convId)); // znikanie dotyczy też wpisów Zeusa i połączeń
       return true;
     } catch (e) { reportErr("podsumowanie", e); return false; }
   }
@@ -627,12 +955,14 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
         const url = days ? `/api/zeus?mode=hours&days=${days}` : "/api/zeus?mode=hours";
         const r = await fetch(url, { method: "POST" });
         const j = await r.json();
+        if (r.status === 429) { setErr(j.error || "Limit zapytań o godziny wyczerpany. Spróbuj później."); return; }
         answer = j.text || j.error || "Brak danych o czasie pracy.";
       } else if (!arg) {
         answer = "Użycie: /zeus <pytanie> albo /zeus godziny";
       } else {
         const r = await fetch("/api/zeus?mode=ask", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ prompt: arg }) });
         const j = await r.json();
+        if (r.status === 429) { setErr(j.error || "Limit pytań do Zeusa wyczerpany. Spróbuj później."); return; }
         answer = j.text || j.error || "Zeus nie odpowiedział.";
       }
       const ok = await sendToConv(a.convo.id, prefix + answer);
@@ -641,37 +971,29 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
   }
 
   async function sendFile(file: File, extra?: { voice?: boolean; duration?: number }) {
-    const a = active; if (!a) return;
+    const a = active; if (!a || a.readOnly || activeBlocked) return;
     try {
       const enc = await encryptFile(file);
       const up = await fetch("/api/files", { method: "POST", headers: { "content-type": "application/octet-stream", "x-sha256": enc.meta.sha256, "x-conversation-id": a.convo.id }, body: enc.blob });
-      const uj = await up.json();
-      if (!up.ok) throw new Error(uj.error || "upload");
+      const uj = await up.json().catch(() => ({}));
+      if (!up.ok) throw new Error((uj.error === "blocked" ? sendErrorText("blocked") : uj.error) || (up.status === 413 ? "Plik jest za duży." : `Serwer nie przyjął pliku (${up.status}).`));
       const meta: FileMeta = { fileId: uj.fileId, url: uj.url, name: file.name, mime: file.type || "application/octet-stream", size: file.size, key: enc.meta.key, iv: enc.meta.iv, sha256: enc.meta.sha256, voice: extra?.voice, duration: extra?.duration };
-      const clientId = crypto.randomUUID();
-      const w = await encryptForActive(a, JSON.stringify(meta));
-      const local: Msg = { id: clientId, clientId, senderId: me.id, mine: true, kind: "file", file: meta, createdAt: new Date().toISOString(), pending: true };
-      setMsgs((prev) => [...prev, local]);
-      if (a.type === "direct") cacheMsgOnAck(a.convo.id, clientId, { kind: "file", file: meta });
-      wsRef.current?.send({ type: "message:send", clientId, conversationId: a.convo.id, ciphertext: w.ciphertext, iv: w.iv, contentKind: "file", keyEpoch: w.keyEpoch ?? 1, expiresSeconds: expire });
+      await sendMessage(a, { kind: "file", file: meta }, expire);
     } catch (e) { reportErr("wysyłka pliku", e); }
   }
 
-  // zapisz plaintext do cache pod PRAWDZIWYM id dopiero po ack (znamy wtedy id)
-  const pendingCache = useRef<Map<string, { convId: string; payload: any }>>(new Map());
-  function cacheMsgOnAck(convId: string, clientId: string, payload: any) { pendingCache.current.set(clientId, { convId, payload }); }
-  useEffect(() => {
-    const ws = wsRef.current; if (!ws) return;
-    return ws.on("message:ack", async (m: any) => {
-      const p = pendingCache.current.get(m.clientId);
-      if (p) { await cacheMsg(p.convId, m.id, p.payload); pendingCache.current.delete(m.clientId); }
-    });
-  }, [ready]);
+  // Pobierz i odszyfruj plik. Serwer trzyma pliki 24 h, potem oddaje 410 (albo 404, gdy skasował też wpis).
+  async function fetchFile(meta: FileMeta): Promise<Uint8Array> {
+    const r = await fetch(`/api/files/${encodeURIComponent(meta.fileId)}`, { cache: "no-store" });
+    if (r.status === 410 || r.status === 404) throw new FileExpiredError();
+    if (!r.ok) throw new Error(`Nie udało się pobrać pliku (${r.status}).`);
+    return decryptFile(new Uint8Array(await r.arrayBuffer()), meta);
+  }
 
   async function downloadFile(meta: FileMeta) {
-    const r = await fetch(meta.url);
-    const buf = new Uint8Array(await r.arrayBuffer());
-    const plain = await decryptFile(buf, meta);
+    let plain: Uint8Array;
+    try { plain = await fetchFile(meta); }
+    catch (e) { if (e instanceof FileExpiredError) setErr(e.message); else reportErr("pobieranie pliku", e); return; }
     // W apce Android (WebView) pobieranie blob: nie działa → zapis przez natywny mostek.
     const bridge = (window as unknown as { AndroidDownload?: { save: (b64: string, name: string, mime: string) => void } }).AndroidDownload;
     if (bridge && typeof bridge.save === "function") {
@@ -686,9 +1008,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
 
   // Pobierz + odszyfruj plik audio → blob URL do odtwarzania (lazy, przy odtworzeniu).
   async function loadAudioUrl(meta: FileMeta): Promise<string> {
-    const r = await fetch(meta.url);
-    const buf = new Uint8Array(await r.arrayBuffer());
-    const plain = await decryptFile(buf, meta);
+    const plain = await fetchFile(meta);
     return URL.createObjectURL(new Blob([plain], { type: meta.mime || "audio/webm" }));
   }
 
@@ -753,6 +1073,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
   function deleteMsg(m: Msg) {
     if (!active || typeof m.id !== "number") return;
     wsRef.current?.send({ type: "message:delete", conversationId: active.convo.id, messageId: m.id, forAll: true });
+    deleteCached(active.convo.id, m.id).catch(() => {});
     setMsgs((prev) => prev.map((x) => (x.id === m.id ? { ...x, deleted: true, text: undefined, file: undefined } : x)));
   }
 
@@ -761,12 +1082,12 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
     const gk = await generateGroupKey();
     const mem = new Map<number, Uint8Array>([[1, gk]]);
     groupKeyMem.current.set(conversation.id, mem);
-    try { await distributeGroupKey(conversation.id, keysRef.current!, 1, gk); } catch { /* część urządzeń może nie mieć kluczy */ }
+    try { await distributeGroupKey(conversation.id, keysRef.current!, 1, gk); } catch { /* openGroup → syncGroup dośle brakujące koperty albo pokaże błąd */ }
     await loadConvos();
     openGroup({ ...conversation, type: "group" });
   }
 
-  const logout = async () => { await fetch("/api/auth/logout", { method: "POST" }); router.push("/login"); };
+  const logout = async () => { lockAllChats(); wsRef.current?.close(); await fetch("/api/auth/logout", { method: "POST" }); router.push("/login"); };
 
   // Rozmowy widoczne (bez „usuniętych" lokalnie).
   const visibleConvos = convos.filter((c) => !hiddenConvs.includes(c.id));
@@ -774,8 +1095,15 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
   const directPeerIds = new Set(visibleConvos.filter((c) => c.type === "direct" && c.other).map((c) => c.other!.id));
   const friendsToShow = friends.friends.filter((f) => !directPeerIds.has(f.id));
 
+  // Świeży stan blokady otwartej rozmowy (active trzyma migawkę z chwili otwarcia).
+  const activeConvo = active ? convos.find((c) => c.id === active.convo.id) ?? active.convo : null;
+  const activeBlocked = !!activeConvo?.blocked;
+  const activePinned = !!active && pinned.includes(active.convo.id);
+  const myRole = members.find((m) => m.id === me.id)?.role;
+
   // Status obecności osoby: Online / aktywny(a) X temu / nic.
   function presenceOf(id: string): { text: string; online: boolean } | null {
+    if (convos.some((c) => c.blocked && c.other?.id === id)) return null;
     const p = presence[id];
     if (!p) return null;
     if (p.online) return { text: "Online", online: true };
@@ -827,12 +1155,44 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
     } catch (e) { reportErr("avatar", e); }
   }
 
-  // --- PIN do otwarcia czatu (lokalna blokada; NIE wpływa na E2EE) ---
-  function pinKey(convId: string) { return `szyfr_pin_${convId}`; }
-  function hasPin(convId: string) { return typeof window !== "undefined" && !!localStorage.getItem(pinKey(convId)); }
-  async function savePin(convId: string, pin: string) { localStorage.setItem(pinKey(convId), await sha256hexStr("szyfr-pin|" + pin)); unlockedConvs.current.add(convId); }
-  function removePin(convId: string) { localStorage.removeItem(pinKey(convId)); unlockedConvs.current.add(convId); }
-  async function checkPin(convId: string, pin: string) { return localStorage.getItem(pinKey(convId)) === (await sha256hexStr("szyfr-pin|" + pin)); }
+  // --- PIN czatu (lokalna blokada + szyfrowanie lokalnej historii; szczegóły w lib/chatlock.ts) ---
+  async function refreshPins() { try { setPinned(await lockedConvIds()); } catch { /* openConvo i tak sprawdza blokadę */ } }
+  function lockNow(convId: string) {
+    lockChat(convId);
+    if (viewRef.current === convId) showConv(null);
+    setPinModal((p) => (p && p.conv.id === convId ? null : p));
+  }
+  async function submitPin(p: { conv: Convo; mode: PinMode; current?: string }, current: string, next: string): Promise<string | null> {
+    const id = p.conv.id;
+    if (p.mode === "unlock") {
+      const r = await unlockChat(id, current);
+      if (!r.ok) return r.error;
+      if (r.needNew) { setPinModal({ conv: p.conv, mode: "renew", current }); return null; }
+    } else {
+      const r = p.mode === "set" ? await setChatPin(id, next)
+        : p.mode === "remove" ? await removeChatPin(id, current)
+        : await changeChatPin(id, p.mode === "renew" ? p.current! : current, next);
+      if (!r.ok) return r.error;
+    }
+    await refreshPins();
+    setPinModal(null);
+    if (p.mode === "unlock" || p.mode === "renew") reallyOpenConvo(p.conv);
+    return null;
+  }
+  async function forgotPin(c: Convo): Promise<string | null> {
+    if (!confirm("Bez PIN-u nie da się odczytać zapisanej historii tego czatu. Usunąć ją z tego urządzenia i zdjąć blokadę? Tego nie można cofnąć.")) return null;
+    // Ukryj też to, co dałoby się pobrać z serwera (grupy) — inaczej ta opcja omijałaby PIN.
+    let lastId = 0;
+    if (c.other?.id !== BOT_ID) {
+      const j = await getJSON<{ messages: any[] }>(`/api/conversations/${c.id}/messages`);
+      lastId = Math.max(0, ...(j.messages || []).map((m) => Number(m.id) || 0));
+    }
+    await forgetChatPin(c.id, lastId);
+    await refreshPins();
+    setPinModal(null);
+    reallyOpenConvo(c);
+    return null;
+  }
 
   // --- „Usuń chat" lokalnie (ukrycie + wyczyszczenie cache; wraca po nowej wiadomości) ---
   function loadHidden(): string[] { try { const v = JSON.parse(localStorage.getItem("szyfr_hidden_convs") || "[]"); return Array.isArray(v) ? v : []; } catch { return []; } }
@@ -841,16 +1201,14 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
     if (!confirm("Usunąć ten czat z tego urządzenia? Twoje wiadomości znikną u Ciebie (druga osoba je zachowa). Czat wróci, gdy przyjdzie nowa wiadomość.")) return;
     try { await clearConvCache(c.id); } catch { /* ignore */ }
     persistHidden(Array.from(new Set([...loadHidden(), c.id])));
-    setActive(null); setMsgs([]); setConvMenuOpen(false);
+    showConv(null); setConvMenuOpen(false);
   }
   async function deleteChatEverywhere(c: Convo) {
     const what = c.type === "group" ? "całą grupę dla wszystkich członków" : "ten czat u obu stron";
     if (!confirm(`Usunąć ${what} na zawsze? Wiadomości zostaną skasowane z serwera i u wszystkich. Tego nie można cofnąć.`)) return;
     wsRef.current?.send({ type: "conversation:delete", conversationId: c.id });
-    try { await clearConvCache(c.id); } catch { /* ignore */ }
-    setConvos((prev) => prev.filter((x) => x.id !== c.id));
-    localStorage.removeItem(`szyfr_pin_${c.id}`); localStorage.removeItem(`szyfr_expire_${c.id}`);
-    setActive(null); setMsgs([]); setConvMenuOpen(false);
+    forgetConvLocally(c.id);
+    showConv(null); setConvMenuOpen(false);
   }
 
   // Zapisz zmiany grupy (nazwa/zdjęcie) — wysyłka do wszystkich + optymistycznie lokalnie.
@@ -861,7 +1219,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
 
   // --- Znikające wiadomości per-czat (zapamiętane lokalnie) ---
   function expireKey(convId: string) { return `szyfr_expire_${convId}`; }
-  function loadExpire(convId: string): number { const v = Number(localStorage.getItem(expireKey(convId))); return Number.isFinite(v) ? v : 0; }
+  function loadExpire(convId: string): number { const v = Number(localStorage.getItem(expireKey(convId))); return Number.isInteger(v) && v > 0 && v <= 2592000 ? v : 0; }
   function setConvExpire(convId: string, v: number) { setExpire(v); localStorage.setItem(expireKey(convId), String(v)); }
 
   // Nazwa/typ rozmowy dla nakładki połączeń (CallUI).
@@ -919,7 +1277,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
                       ? (c.avatarUrl ? <Avatar url={c.avatarUrl} name={c.title} size={36} /> : <span className="flex size-9 shrink-0 items-center justify-center rounded-full bg-accent/15 text-accent"><LuUsers className="size-4" /></span>)
                       : <AvatarP url={c.other?.avatarUrl} name={c.other?.displayName || c.other?.username} size={36} online={presenceOf(c.other?.id || "")?.online} />}
                     <span className="flex min-w-0 flex-1 flex-col">
-                      <span className="flex items-center gap-1 truncate font-medium">{hasPin(c.id) && <LuLock className="size-3 shrink-0 text-zinc-400" />}{c.type === "direct" ? (c.other?.displayName || "@" + c.other?.username) : c.title}</span>
+                      <span className="flex items-center gap-1 truncate font-medium">{pinned.includes(c.id) && <LuLock className="size-3 shrink-0 text-zinc-400" />}{c.type === "direct" ? (c.other?.displayName || "@" + c.other?.username) : c.title}</span>
                       {typing
                         ? <span className="flex items-center gap-1 text-xs text-accent"><span className="typing-dots"><span></span><span></span><span></span></span> pisze…</span>
                         : c.type === "direct" && presenceOf(c.other?.id || "") && <span className={`truncate text-xs ${presenceOf(c.other?.id || "")!.online ? "text-emerald-500" : "text-zinc-400"}`}>{presenceOf(c.other?.id || "")!.text}</span>}
@@ -930,7 +1288,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
               })}
               {friendsToShow.length > 0 && <p className="px-3 pt-3 text-xs font-medium text-zinc-500">Znajomi</p>}
               {friendsToShow.map((f) => (
-                <button key={f.id} onClick={() => openDirect(f)} className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm transition-colors hover:bg-zinc-100 dark:hover:bg-zinc-800">
+                <button key={f.id} onClick={() => { const c = convos.find((x) => x.type === "direct" && x.other?.id === f.id); if (c) void openConvo(c); else void openDirect(f); }} className="flex w-full items-center gap-2.5 px-3 py-2 text-left text-sm transition-colors hover:bg-zinc-100 dark:hover:bg-zinc-800">
                   <AvatarP url={f.avatarUrl} name={f.displayName || f.username} size={36} online={presenceOf(f.id)?.online} />
                   <span className="flex min-w-0 flex-col">
                     <span className="truncate">{f.displayName || "@" + f.username}</span>
@@ -950,7 +1308,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
           <>
             <header className="nav-glass flex items-center justify-between px-2 py-2 md:px-3">
               <div className="flex min-w-0 items-center gap-1.5 font-medium">
-                <button className="icon-btn md:hidden" title="Wróć do listy" onClick={() => { setActive(null); setMsgs([]); }}><LuArrowLeft className="size-5" /></button>
+                <button className="icon-btn md:hidden" title="Wróć do listy" onClick={() => showConv(null)}><LuArrowLeft className="size-5" /></button>
                 {active.type === "group" ? (
                   <button className="flex min-w-0 items-center gap-2 rounded-full px-1 py-0.5 transition hover:bg-zinc-100 dark:hover:bg-zinc-800" title="Edytuj grupę" onClick={() => setGroupEditor(active.convo)}>
                     {active.convo.avatarUrl ? <Avatar url={active.convo.avatarUrl} name={active.convo.title} size={32} /> : <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-accent/15 text-accent"><LuUsers className="size-4" /></span>}
@@ -967,7 +1325,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
                 )}
               </div>
               <div className="flex items-center gap-1">
-                {!active.bot && <button className="icon-btn" title="Połączenie głosowe / ekran" onClick={() => callRef.current?.startCall(active.convo.id)}><LuPhone className="size-5 text-accent" /></button>}
+                {!active.bot && !activeBlocked && !active.readOnly && <button className="icon-btn" title="Połączenie głosowe / ekran" onClick={() => callRef.current?.startCall(active.convo.id)}><LuPhone className="size-5 text-accent" /></button>}
                 {active.type === "direct" && !active.bot && <button className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-600 transition hover:bg-zinc-100 active:scale-95 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800" onClick={() => setShowSafety((s) => !s)}><LuShieldCheck className="size-3.5 text-accent" /> Weryfikacja</button>}
                 <div className="relative">
                   <button className="icon-btn" title="Menu czatu" onClick={() => setConvMenuOpen((o) => !o)}><LuEllipsisVertical className="size-5" /></button>
@@ -987,26 +1345,41 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
                             <button className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800" onClick={() => { setConvMenuOpen(false); setGroupEditor(active.convo); }}>
                               <LuPencil className="size-4 text-accent" /> Edytuj grupę (nazwa, zdjęcie)
                             </button>
+                            <button className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800" onClick={() => { setConvMenuOpen(false); setMembersOpen(true); loadMembers(active.convo.id).catch((e) => reportErr("lista członków", e)); }}>
+                              <LuUsers className="size-4 text-accent" /> Członkowie grupy
+                            </button>
                           </>
                         )}
                         <div className="border-t border-zinc-200 dark:border-zinc-800" />
                         {/* PIN do otwarcia czatu */}
-                        <button className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800" onClick={() => { setConvMenuOpen(false); setPinModal({ conv: active.convo, mode: "set" }); }}>
-                          <LuLock className="size-4 text-accent" /> {hasPin(active.convo.id) ? "Zmień PIN do otwarcia" : "Ustaw PIN do otwarcia"}
+                        <button className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800" onClick={() => { setConvMenuOpen(false); setPinModal({ conv: active.convo, mode: activePinned ? "change" : "set" }); }}>
+                          <LuLock className="size-4 text-accent" /> {activePinned ? "Zmień PIN do otwarcia" : "Ustaw PIN do otwarcia"}
                         </button>
-                        {hasPin(active.convo.id) && (
-                          <button className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800" onClick={() => { removePin(active.convo.id); setConvMenuOpen(false); }}>
-                            <LuX className="size-4 text-zinc-500" /> Usuń PIN z tego czatu
-                          </button>
+                        {activePinned && (
+                          <>
+                            <button className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800" onClick={() => { setConvMenuOpen(false); lockNow(active.convo.id); }}>
+                              <LuLock className="size-4 text-accent" /> Zablokuj teraz
+                            </button>
+                            <button className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800" onClick={() => { setConvMenuOpen(false); setPinModal({ conv: active.convo, mode: "remove" }); }}>
+                              <LuX className="size-4 text-zinc-500" /> Usuń PIN z tego czatu
+                            </button>
+                          </>
                         )}
                         <div className="border-t border-zinc-200 dark:border-zinc-800" />
+                        {active.type === "direct" && !active.bot && (
+                          <button className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800" onClick={() => setBlocked(activeConvo!, !activeConvo!.blockedByMe)}>
+                            <LuBan className="size-4 text-red-600" /> {activeConvo?.blockedByMe ? "Odblokuj" : "Zablokuj"}
+                          </button>
+                        )}
                         {/* Usuń chat — lokalnie / u wszystkich */}
                         <button className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm text-red-600 hover:bg-red-50 dark:hover:bg-red-950/30" onClick={() => deleteChat(active.convo)}>
                           <LuTrash2 className="size-4" /> Usuń chat (tylko u mnie)
                         </button>
-                        <button className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm text-red-700 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30" onClick={() => deleteChatEverywhere(active.convo)}>
-                          <LuTrash2 className="size-4" /> Usuń u wszystkich (serwer + 2 strony)
-                        </button>
+                        {(active.type === "direct" || myRole === "owner") && (
+                          <button className="flex w-full items-center gap-2.5 px-3 py-2.5 text-left text-sm text-red-700 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950/30" onClick={() => deleteChatEverywhere(active.convo)}>
+                            <LuTrash2 className="size-4" /> {active.type === "group" ? "Usuń grupę u wszystkich" : "Usuń u wszystkich (serwer + 2 strony)"}
+                          </button>
+                        )}
                       </div>
                     </>
                   )}
@@ -1025,6 +1398,11 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
                 <span className="typing-dots"><span></span><span></span><span></span></span> Łączę z serwerem…
               </div>
             )}
+            {active.type === "group" && rekeyWait[active.convo.id] && (
+              <div className="flex items-center gap-2 border-b border-amber-300 bg-amber-50 p-2 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
+                <LuTriangleAlert className="size-4 shrink-0" /> {NO_REKEY}
+              </div>
+            )}
             {active.keyChanged && (
               <div className="flex items-center gap-2 border-b border-amber-300 bg-amber-50 p-2 text-xs text-amber-800 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-300">
                 <LuTriangleAlert className="size-4 shrink-0" /> Klucz tego rozmówcy się ZMIENIŁ (nowe urządzenie lub próba podmiany). Zweryfikujcie safety number przed zaufaniem.
@@ -1039,7 +1417,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
             <div ref={scrollRef} className="flex-1 space-y-1.5 overflow-y-auto p-4">
               {msgs.map((m, i) => {
                 const sel = reactFor === m.id;
-                const canAct = !m.deleted && typeof m.id === "number";
+                const canAct = !m.deleted && typeof m.id === "number" && !activeBlocked;
                 const agg = aggReactions(m.reactions);
                 const prev = msgs[i - 1];
                 const firstOfRun = !prev || prev.senderId !== m.senderId || prev.mine !== m.mine;
@@ -1071,14 +1449,23 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
                         {/* stopka: godzina + ptaszki (jak WhatsApp) */}
                         <div className={`mt-0.5 flex items-center justify-end gap-1 text-[10px] ${m.mine ? "text-white/70" : "text-zinc-400"}`}>
                           {m.edited && !m.deleted && <span>edytowano</span>}
+                          {m.expiresAt && <LuTimer className="size-3" />}
                           <span>{fmtTime(m.createdAt)}</span>
-                          {m.mine && !m.deleted && (
+                          {m.mine && !m.deleted && !m.failed && (
                             <button onClick={(e) => { e.stopPropagation(); setReceiptDetailFor(receiptDetailFor === m.id ? null : m.id); setReactFor(null); }} title="Kto dostał / odczytał" className="ml-0.5 flex items-center">
                               <Ticks state={tickState(m)} />
                             </button>
                           )}
                         </div>
                       </div>
+
+                      {m.failed && m.clientId && (
+                        <div className="mt-1 flex flex-wrap items-center justify-end gap-2 text-xs text-red-600 dark:text-red-400">
+                          <span className="flex items-center gap-1" title={m.failed}><LuTriangleAlert className="size-3.5" /> Nie wysłano</span>
+                          <button className="flex items-center gap-1 underline" onClick={() => retrySend(m.clientId!)}><LuRotateCw className="size-3" /> Ponów</button>
+                          <button className="underline" onClick={() => discardSend(m.clientId!)}>Usuń</button>
+                        </div>
+                      )}
 
                       {/* szczegóły doręczenia: kto dostarczył / odczytał */}
                       {receiptDetailFor === m.id && m.mine && !m.deleted && (
@@ -1148,16 +1535,32 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
                   <LuSparkles className="size-4 text-accent" /> Czat „Szyfr AI". Tu dostajesz swoje zadania.
                 </div>
               )}
+              {!active.bot && (activeBlocked || active.readOnly) && active.convo.other && (
+                <div className="flex flex-wrap items-center justify-center gap-2 py-2 text-center text-xs text-zinc-500">
+                  {activeConvo?.blockedByMe ? (
+                    <><LuBan className="size-4 text-red-600" /> Ta osoba jest zablokowana. <button className="btn-ghost !px-3 !py-1 text-xs" onClick={() => setBlocked(activeConvo, false)}>Odblokuj</button></>
+                  ) : activeBlocked ? (
+                    <><LuBan className="size-4" /> Nie możesz pisać w tej rozmowie.</>
+                  ) : friends.friends.some((f) => f.id === active.convo.other!.id) ? (
+                    <>Znów jesteście znajomymi. <button className="btn-ghost !px-3 !py-1 text-xs" onClick={() => openDirect(active.convo.other!)}>Wróć do rozmowy</button></>
+                  ) : invited === active.convo.other.id ? (
+                    <>Zaproszenie wysłane. Napiszesz, gdy zostanie przyjęte.</>
+                  ) : (
+                    <>Nie jesteście znajomymi, więc nie możecie do siebie pisać. <button className="btn-ghost !px-3 !py-1 text-xs" onClick={() => inviteAgain(active.convo.other!)}>Wyślij zaproszenie</button></>
+                  )}
+                </div>
+              )}
               {!active.bot && editing && (
                 <div className="anim-fade mb-2 flex items-center gap-2 rounded-lg border border-accent/40 bg-accent/5 px-3 py-1.5 text-xs">
                   <LuPencil className="size-3.5 text-accent" /> <span className="flex-1 truncate text-zinc-600 dark:text-zinc-300">Edytujesz: {editing.text}</span>
                   <button onClick={() => { setEditing(null); setInput(""); }} title="Anuluj"><LuX className="size-4" /></button>
                 </div>
               )}
-              {active.bot ? null : recording ? (
+              {active.bot || activeBlocked || active.readOnly ? null : recording ? (
                 <div className="anim-fade flex items-center gap-3 rounded-lg bg-red-50 px-3 py-2.5 dark:bg-red-950/30">
                   <span className="size-2.5 animate-pulse rounded-full bg-red-500" />
                   <span className="text-sm tabular-nums text-red-600 dark:text-red-400">Nagrywanie… {fmtDur(recSecs)}</span>
+                  <span className="text-[11px] text-zinc-500">Dostępna 24 h</span>
                   <button className="btn-ghost ml-auto !px-2 text-zinc-500" title="Anuluj" onClick={() => stopRecording(true)}><LuTrash2 className="size-4" /></button>
                   <button className="btn-accent !px-3" title="Wyślij głosówkę" onClick={() => stopRecording(false)}><LuSend className="size-4" /></button>
                 </div>
@@ -1188,6 +1591,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
                           <span className="flex size-11 items-center justify-center rounded-full bg-sky-500/15 text-sky-500"><LuFile className="size-5" /></span>
                           <span className="text-xs">Dokumenty</span>
                         </button>
+                        <p className="col-span-3 flex items-center justify-center gap-1.5 text-center text-[11px] text-zinc-500"><LuClock className="size-3.5" /> Pliki są dostępne przez 24 godziny, potem serwer je kasuje.</p>
                       </div>
                     </>
                   )}
@@ -1219,6 +1623,9 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
 
       {showAdd && <AddFriend onClose={() => { setShowAdd(false); loadFriends(); }} />}
       {showGroup && <NewGroup friends={friends.friends} onCreate={createGroup} onClose={() => setShowGroup(false)} />}
+      {membersOpen && active?.type === "group" && (
+        <GroupMembers members={members} meId={me.id} onRemove={(id) => removeMember(active.convo, id)} onClose={() => setMembersOpen(false)} />
+      )}
       {groupEditor && <GroupEditor conv={groupEditor} onSave={(patch) => saveGroup(groupEditor, patch)} onClose={() => setGroupEditor(null)} />}
       {drawerOpen && (
         <Drawer
@@ -1237,48 +1644,114 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
       )}
       {proofFor != null && <ProofDialog onCancel={() => setProofFor(null)} onSubmit={(proofs) => markTaskDone(proofFor!, proofs)} />}
       {pinModal && (
-        <PinModal
-          mode={pinModal.mode}
-          hint={pinModal.mode === "unlock" ? "Ten czat jest zablokowany. Wpisz PIN, aby go otworzyć." : "PIN będzie wymagany przy otwieraniu tego czatu na tym urządzeniu."}
-          onSubmit={async (pin) => {
-            if (pinModal.mode === "set") { await savePin(pinModal.conv.id, pin); setPinModal(null); return null; }
-            if (!(await checkPin(pinModal.conv.id, pin))) return "Błędny PIN.";
-            unlockedConvs.current.add(pinModal.conv.id);
-            const c = pinModal.conv; setPinModal(null); reallyOpenConvo(c);
-            return null;
-          }}
-          onCancel={() => setPinModal(null)}
-        />
+        <PinModal key={pinModal.conv.id + pinModal.mode} mode={pinModal.mode}
+          onSubmit={(current, next) => submitPin(pinModal, current, next)}
+          onForgot={() => forgotPin(pinModal.conv)}
+          onCancel={() => setPinModal(null)} />
       )}
     </div>
   );
 }
 
-function PinModal({ mode, hint, onSubmit, onCancel }: { mode: "set" | "unlock"; hint: string; onSubmit: (pin: string) => Promise<string | null>; onCancel: () => void }) {
-  const [pin, setPin] = useState("");
+type PinMode = "unlock" | "set" | "change" | "remove" | "renew"; // renew = stary, za krótki PIN do wymiany
+const PIN_TEXT: Record<PinMode, { title: string; hint: string; button: string }> = {
+  unlock: { title: "Wpisz PIN", hint: "Ten czat jest zablokowany. Wpisz PIN, aby go otworzyć.", button: "Otwórz" },
+  set: { title: "Ustaw PIN", hint: "PIN zaszyfruje historię tego czatu na tym urządzeniu. Bez niego nie da się jej odzyskać.", button: "Zapisz" },
+  change: { title: "Zmień PIN", hint: "Podaj obecny PIN, a potem dwa razy nowy.", button: "Zapisz" },
+  remove: { title: "Usuń PIN", hint: "Podaj obecny PIN, aby zdjąć blokadę z tego czatu.", button: "Usuń PIN" },
+  renew: { title: "Ustaw nowy PIN", hint: "Dotychczasowy PIN jest za słaby. Ustaw nowy, aby otworzyć czat.", button: "Zapisz i otwórz" },
+};
+
+function PinModal({ mode, onSubmit, onForgot, onCancel }: { mode: PinMode; onSubmit: (current: string, next: string) => Promise<string | null>; onForgot: () => Promise<string | null>; onCancel: () => void }) {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [again, setAgain] = useState("");
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
-  async function go() {
-    if (pin.length < 4) { setErr("PIN musi mieć od 4 do 8 cyfr."); return; }
-    setBusy(true);
-    const e = await onSubmit(pin);
+  const askCurrent = mode === "unlock" || mode === "change" || mode === "remove";
+  const askNew = mode === "set" || mode === "change" || mode === "renew";
+  const t = PIN_TEXT[mode];
+  async function run(fn: () => Promise<string | null>) {
+    if (busy) return;
+    setBusy(true); setErr("");
+    let e: string | null;
+    try { e = await fn(); } catch (x) { e = x instanceof Error ? x.message : "Nie udało się."; }
     setBusy(false);
-    if (e) { setErr(e); setPin(""); }
+    if (e) { setErr(e); setCurrent(""); }
   }
+  function go() {
+    if (askCurrent && !current) { setErr("Wpisz PIN."); return; }
+    if (askNew) {
+      const p = pinProblem(next);
+      if (p) { setErr(p); return; }
+      if (next !== again) { setErr("Nowe PIN-y nie są takie same."); return; }
+    }
+    void run(() => onSubmit(current, next));
+  }
+  const field = (value: string, set: (v: string) => void, label: string, first: boolean) => (
+    <input autoFocus={first} type="password" autoComplete="off" value={value} maxLength={PIN_MAX}
+      onChange={(e) => { set(e.target.value); setErr(""); }}
+      onKeyDown={(e) => { if (e.key === "Enter") go(); }}
+      placeholder={label} aria-label={label} className="input mt-2 w-full text-center" />
+  );
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4" onClick={onCancel}>
       <div className="anim-pop w-full max-w-xs rounded-2xl bg-white p-5 shadow-xl dark:bg-zinc-900" onClick={(e) => e.stopPropagation()}>
-        <div className="mb-1 flex items-center gap-2 font-semibold"><LuLock className="text-accent" /> {mode === "unlock" ? "Wpisz PIN" : "Ustaw PIN"}</div>
-        <p className="mb-3 text-xs text-zinc-500">{hint}</p>
-        <input autoFocus type="password" inputMode="numeric" value={pin}
-          onChange={(e) => { setPin(e.target.value.replace(/\D/g, "").slice(0, 8)); setErr(""); }}
-          onKeyDown={(e) => { if (e.key === "Enter") go(); }}
-          placeholder="PIN (4–8 cyfr)" className="input w-full text-center text-lg tracking-[0.3em]" />
+        <div className="mb-1 flex items-center gap-2 font-semibold"><LuLock className="text-accent" /> {t.title}</div>
+        <p className="mb-1 text-xs text-zinc-500">{t.hint}</p>
+        {askCurrent && field(current, setCurrent, mode === "unlock" ? "PIN" : "Obecny PIN", true)}
+        {askNew && field(next, setNext, `Nowy PIN (min. ${PIN_MIN} cyfr lub liter)`, !askCurrent)}
+        {askNew && field(again, setAgain, "Powtórz nowy PIN", false)}
         {err && <p className="mt-2 text-xs text-red-600">{err}</p>}
         <div className="mt-4 flex gap-2">
           <button className="btn-ghost flex-1" onClick={onCancel}>Anuluj</button>
-          <button className="btn-accent flex-1" onClick={go} disabled={busy}>{mode === "unlock" ? "Otwórz" : "Zapisz"}</button>
+          <button className="btn-accent flex-1" onClick={go} disabled={busy}>{busy ? "Chwila…" : t.button}</button>
         </div>
+        {mode === "unlock" && <button className="mt-3 w-full text-center text-xs text-zinc-500 underline" disabled={busy} onClick={() => run(onForgot)}>Zapomniałem PIN</button>}
+      </div>
+    </div>
+  );
+}
+
+const ROLE_PL: Record<Role, string> = { owner: "właściciel", admin: "administrator", member: "członek" };
+
+// Lista członków grupy: usuwanie (właściciel/administrator) i opuszczanie grupy.
+function GroupMembers({ members, meId, onRemove, onClose }: { members: Member[]; meId: string; onRemove: (userId: string) => Promise<void>; onClose: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const role = members.find((m) => m.id === meId)?.role;
+  const canRemove = (m: Member) => m.id !== meId && (role === "owner" || (role === "admin" && m.role === "member"));
+  async function remove(m: Member) {
+    const self = m.id === meId;
+    if (!confirm(self ? "Opuścić tę grupę? Jej historia zniknie z tego urządzenia." : `Usunąć ${m.displayName || "@" + m.username} z grupy? Nowych wiadomości już nie odczyta.`)) return;
+    setBusy(true); setErr("");
+    try { await onRemove(m.id); if (self) onClose(); }
+    catch (e) { setErr(e instanceof Error ? e.message : "Nie udało się."); }
+    finally { setBusy(false); }
+  }
+  const self = members.find((m) => m.id === meId);
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/50 p-4" onClick={onClose}>
+      <div className="anim-pop w-full max-w-sm rounded-2xl bg-white p-5 shadow-xl dark:bg-zinc-900" onClick={(e) => e.stopPropagation()}>
+        <div className="mb-3 flex items-center gap-2 font-semibold"><LuUsers className="text-accent" /> Członkowie grupy <span className="text-xs font-normal text-zinc-500">({members.length})</span>
+          <button className="ml-auto" title="Zamknij" onClick={onClose}><LuX className="size-4" /></button>
+        </div>
+        <div className="max-h-72 overflow-y-auto">
+          {members.length === 0 && <p className="py-2 text-sm text-zinc-500">Wczytuję…</p>}
+          {members.map((m) => (
+            <div key={m.id} className="flex items-center gap-2.5 py-1.5 text-sm">
+              <Avatar url={m.avatarUrl} name={m.displayName || m.username} size={32} />
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="truncate">{m.id === meId ? "Ty" : m.displayName || "@" + m.username}</span>
+                <span className="text-xs text-zinc-500">{ROLE_PL[m.role]}</span>
+              </span>
+              {canRemove(m) && <button className="text-xs text-red-600 hover:underline disabled:opacity-50" disabled={busy} onClick={() => remove(m)}>Usuń</button>}
+            </div>
+          ))}
+        </div>
+        {err && <p className="mt-2 text-xs text-red-600">{err}</p>}
+        {self && role !== "owner" && <button className="btn-ghost mt-4 w-full !text-red-600" disabled={busy} onClick={() => remove(self)}><LuLogOut className="size-4" /> Opuść grupę</button>}
+        {role === "owner" && <p className="mt-3 text-xs text-zinc-500">Jako właściciel nie możesz opuścić grupy. Możesz ją usunąć u wszystkich z menu czatu.</p>}
       </div>
     </div>
   );
@@ -1663,18 +2136,21 @@ function VoiceMessage({ meta, mine, loadUrl }: { meta: FileMeta; mine: boolean; 
   const [playing, setPlaying] = useState(false);
   const [cur, setCur] = useState(0);
   const [dur, setDur] = useState(meta.duration || 0);
+  const [err, setErr] = useState("");
   const audioRef = useRef<HTMLAudioElement | null>(null);
   useEffect(() => { if (url) { audioRef.current?.play().catch(() => {}); } }, [url]);
   useEffect(() => () => { if (url) URL.revokeObjectURL(url); }, [url]);
   async function toggle() {
     if (!url) {
       setLoading(true);
-      try { setUrl(await loadUrl(meta)); } catch { /* ignore */ } finally { setLoading(false); }
+      setErr("");
+      try { setUrl(await loadUrl(meta)); } catch (e) { setErr(e instanceof FileExpiredError ? e.message : "Nie udało się wczytać nagrania."); } finally { setLoading(false); }
       return;
     }
     const a = audioRef.current; if (!a) return;
     if (a.paused) a.play().catch(() => {}); else a.pause();
   }
+  if (err === FILE_EXPIRED) return <span className="text-xs italic opacity-70">{err}</span>;
   const pct = dur ? Math.min(100, ((playing || cur ? cur : 0) / dur) * 100) : 0;
   return (
     <div className="flex min-w-[180px] items-center gap-2">
@@ -1684,6 +2160,7 @@ function VoiceMessage({ meta, mine, loadUrl }: { meta: FileMeta; mine: boolean; 
       <div className={`h-1.5 flex-1 overflow-hidden rounded-full ${mine ? "bg-white/30" : "bg-zinc-300 dark:bg-zinc-600"}`}>
         <div className={`h-full rounded-full ${mine ? "bg-white" : "bg-accent"}`} style={{ width: pct + "%" }} />
       </div>
+      {err && <span className="text-[11px] italic opacity-80">{err}</span>}
       <span className="text-[11px] tabular-nums opacity-80">{fmtDur((playing || cur) ? cur : dur)}</span>
       {url && <audio ref={audioRef} src={url} preload="metadata" className="hidden"
         onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
@@ -1697,14 +2174,14 @@ function VoiceMessage({ meta, mine, loadUrl }: { meta: FileMeta; mine: boolean; 
 // Obraz w czacie: pobiera+odszyfrowuje, pokazuje miniaturę, klik = pełny ekran.
 function ImageMessage({ meta, loadUrl }: { meta: FileMeta; loadUrl: (m: FileMeta) => Promise<string> }) {
   const [url, setUrl] = useState<string | null>(null);
-  const [err, setErr] = useState(false);
+  const [err, setErr] = useState("");
   const [big, setBig] = useState(false);
   useEffect(() => {
     let alive = true; let made: string | null = null;
-    loadUrl(meta).then((x) => { if (alive) { made = x; setUrl(x); } else URL.revokeObjectURL(x); }).catch(() => { if (alive) setErr(true); });
+    loadUrl(meta).then((x) => { if (alive) { made = x; setUrl(x); } else URL.revokeObjectURL(x); }).catch((e) => { if (alive) setErr(e instanceof FileExpiredError ? e.message : "[nie udało się wczytać obrazu]"); });
     return () => { alive = false; if (made) URL.revokeObjectURL(made); };
   }, [meta]); // eslint-disable-line react-hooks/exhaustive-deps
-  if (err) return <span className="text-xs italic opacity-70">[nie udało się wczytać obrazu]</span>;
+  if (err) return <span className="text-xs italic opacity-70">{err}</span>;
   if (!url) return <div className="flex h-40 w-52 items-center justify-center rounded-lg bg-black/10 dark:bg-white/10"><span className="size-5 animate-spin rounded-full border-2 border-current border-t-transparent opacity-50" /></div>;
   return (
     <>

@@ -3,10 +3,22 @@ import { execute, queryOne } from "@/lib/db";
 import { currentUser } from "@/lib/auth";
 import { newId } from "@/lib/ids";
 import { ok, bad } from "@/lib/http";
+import { rateLimit } from "@/lib/redis";
+import { x25519 } from "@noble/curves/ed25519.js";
 import type { RowDataPacket } from "mysql2";
 
 function fromB64u(s: string): Buffer {
   return Buffer.from(s.replace(/-/g, "+").replace(/_/g, "/"), "base64");
+}
+
+/** Klucz niskiego rzędu (np. same zera) daje stały sekret, a u innych wywraca szyfrowanie klucza grupy. */
+function usableX25519(pub: Buffer): boolean {
+  try {
+    x25519.getSharedSecret(x25519.utils.randomSecretKey(), new Uint8Array(pub));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function POST(req: NextRequest) {
@@ -25,6 +37,7 @@ export async function POST(req: NextRequest) {
   const x = fromB64u(b.x25519);
   const ed = fromB64u(b.ed25519);
   if (x.length !== 32 || ed.length !== 32) return bad("Nieprawidłowy rozmiar kluczy.");
+  if (!usableX25519(x)) return bad("Nieprawidłowy klucz X25519.");
 
   let deviceId = String(body.deviceId || "");
   const existing = deviceId
@@ -32,6 +45,10 @@ export async function POST(req: NextRequest) {
     : null;
 
   if (!existing) {
+    // Nowe urządzenie to rzadkość (instalacja, wyczyszczone dane); ponowna rejestracja istniejącego nie ma limitu.
+    if (!(await rateLimit(`device:new:h:${u.id}`, 10, 3600)) || !(await rateLimit(`device:new:d:${u.id}`, 30, 86400))) {
+      return bad("Za dużo nowych urządzeń na tym koncie. Spróbuj później.", 429);
+    }
     deviceId = newId();
     await execute("INSERT INTO devices (id, user_id, name, last_seen_at) VALUES (?, ?, ?, NOW())", [
       deviceId,

@@ -11,13 +11,31 @@ export const redis: Redis =
 
 if (process.env.NODE_ENV !== "production") global.__chatRedis = redis;
 
+// INCR i EXPIRE w jednym skrypcie: licznik nigdy nie zostaje bez czasu wygaśnięcia
+// (TTL < 0 naprawia też ewentualne stare klucze bez terminu).
+const RATE_LUA = `
+local n = redis.call('INCR', KEYS[1])
+if n == 1 or redis.call('TTL', KEYS[1]) < 0 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+return n`;
+
+const REFUND_LUA = `
+local n = tonumber(redis.call('GET', KEYS[1]) or '0')
+if n > 0 then return redis.call('DECR', KEYS[1]) end
+return 0`;
+
 /**
- * Prosty rate-limiter oparty o okno stałe w Redisie.
+ * Atomowy rate-limiter oparty o okno stałe w Redisie.
  * @returns true gdy akcja dozwolona, false gdy limit przekroczony.
  */
 export async function rateLimit(key: string, max: number, windowSec: number): Promise<boolean> {
-  const k = `rl:${key}`;
-  const n = await redis.incr(k);
-  if (n === 1) await redis.expire(k, windowSec);
+  const n = Number(await redis.eval(RATE_LUA, 1, `rl:${key}`, windowSec));
   return n <= max;
+}
+
+/**
+ * Oddaj jedno użycie limitu. Do limitów liczących tylko błędy: próbę rezerwujemy PRZED sprawdzeniem
+ * (równoległe żądania nie ominą limitu), a po sukcesie zwracamy.
+ */
+export async function refundLimit(key: string): Promise<void> {
+  await redis.eval(REFUND_LUA, 1, `rl:${key}`);
 }

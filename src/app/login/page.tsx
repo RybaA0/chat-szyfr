@@ -132,10 +132,11 @@ export default function LoginPage() {
               </div>
               {needTotp && (
                 <div>
-                  <label className={labelCls}>Kod 2FA</label>
+                  <label className={labelCls}>Kod 2FA lub kod zapasowy</label>
                   <input
                     className={field}
-                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    autoCapitalize="characters"
                     value={form.totp}
                     onChange={(e) => setForm({ ...form, totp: e.target.value })}
                     placeholder="123456"

@@ -2,6 +2,8 @@ import { NextRequest } from "next/server";
 import { query, queryOne } from "@/lib/db";
 import { currentUser } from "@/lib/auth";
 import { ok, bad } from "@/lib/http";
+import { BOT_ID } from "@/lib/admin";
+import { expiresUnixSql, liveSql } from "@/lib/expiry-server";
 import type { RowDataPacket } from "mysql2";
 
 type MsgRow = RowDataPacket & {
@@ -15,7 +17,7 @@ type MsgRow = RowDataPacket & {
   edited_message_id: number | string | null;
   edited_at: string | null;
   deleted_for_all: number;
-  expires_at: string | null;
+  expires_unix: number | string | null;
   created_at: string;
 };
 
@@ -30,8 +32,8 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
   if (!conversationId) return bad("Nieprawidłowe dane.");
 
   // Autoryzacja: członkostwo w konwersacji.
-  const member = await queryOne<RowDataPacket>(
-    "SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ? LIMIT 1",
+  const member = await queryOne<RowDataPacket & { type: "direct" | "group" }>(
+    "SELECT c.type FROM conversation_members cm JOIN conversations c ON c.id = cm.conversation_id WHERE cm.conversation_id = ? AND cm.user_id = ?",
     [conversationId, u.id],
   );
   if (!member) return bad("Brak dostępu.", 403);
@@ -43,11 +45,14 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
   const limitRaw = Number(sp.get("limit") || 50);
   const limit = Math.min(100, Math.max(1, Number.isFinite(limitRaw) ? Math.floor(limitRaw) : 50));
 
+  // Wygasłe pomijamy, zanim ws-server je skasuje. Czas porównuje baza, a do klienta idzie
+  // jako czas uniksowy — tak samo jak w ws-server, więc strefa procesu Node nie ma znaczenia.
   const sql =
     `SELECT id, sender_id, content_kind, ciphertext, nonce, key_epoch, reply_to_id,
-            edited_message_id, edited_at, deleted_for_all, expires_at, created_at
+            edited_message_id, edited_at, deleted_for_all, ${expiresUnixSql()} AS expires_unix, created_at
        FROM messages
-      WHERE conversation_id = ?` +
+      WHERE conversation_id = ?
+        AND ${liveSql()}` +
     (before ? " AND id < ?" : "") +
     ` ORDER BY id DESC LIMIT ${limit}`;
 
@@ -76,8 +81,17 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
   if (myIds.length) {
     const ph = myIds.map(() => "?").join(",");
     const rc = await query<RowDataPacket & { message_id: string | number; user_id: string; status: string }>(
-      `SELECT message_id, user_id, status FROM message_receipts WHERE message_id IN (${ph})`,
-      myIds,
+      member.type === "group"
+        ? `SELECT message_id, user_id, status FROM message_receipts WHERE message_id IN (${ph})`
+        // Rozmowa 1-na-1: potwierdzenie, które powstało już po blokadzie (zaległość pobrana przez drugą stronę),
+        // zdradzałoby, kiedy była w aplikacji — pokazujemy „wysłano”.
+        : `SELECT r.message_id, r.user_id,
+                  IF(r.user_id <> ? AND EXISTS (
+                       SELECT 1 FROM blocks b
+                        WHERE ((b.blocker_id = r.user_id AND b.blocked_id = ?) OR (b.blocker_id = ? AND b.blocked_id = r.user_id))
+                          AND b.created_at <= r.updated_at), 'sent', r.status) AS status
+             FROM message_receipts r WHERE r.message_id IN (${ph})`,
+      member.type === "group" ? myIds : [BOT_ID, u.id, u.id, ...myIds],
     );
     for (const r of rc) {
       const k = String(r.message_id);
@@ -101,7 +115,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ id: 
         editedMessageId: m.edited_message_id != null ? String(m.edited_message_id) : null,
         editedAt: m.edited_at,
         deletedForAll: deleted,
-        expiresAt: m.expires_at,
+        expiresAt: m.expires_unix != null ? new Date(Number(m.expires_unix) * 1000).toISOString() : null,
         createdAt: m.created_at,
         reactions: reactMap.get(String(m.id)) || [],
         receipts: rcptMap.get(String(m.id)) || [],

@@ -3,6 +3,7 @@ import { query } from "@/lib/db";
 import { currentUser } from "@/lib/auth";
 import { redis } from "@/lib/redis";
 import { ok, bad } from "@/lib/http";
+import { blockStates } from "@/lib/blocks-server";
 import type { RowDataPacket } from "mysql2";
 
 // Obecność kontaktów: online (klucz presence:<id> w Redis) + ostatnia aktywność (users.last_seen_at).
@@ -26,7 +27,11 @@ export async function GET(req: NextRequest) {
   const lastSeen = new Map<string, string | null>();
   for (const r of rows) lastSeen.set(r.id, r.last_seen_at ? new Date(r.last_seen_at).toISOString() : null);
 
+  // Blokada w dowolną stronę ukrywa obecność.
+  const blocks = await blockStates(u.id, ids);
+
   ids.forEach((id, i) => {
+    if (blocks.has(id)) { presence[id] = { online: false, lastSeen: null }; return; }
     presence[id] = { online: onlineVals[i] === "1", lastSeen: lastSeen.get(id) ?? null };
   });
   return ok({ presence });

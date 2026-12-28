@@ -1,6 +1,8 @@
 import { query, queryOne } from "@/lib/db";
 import { currentUser } from "@/lib/auth";
 import { ok, bad } from "@/lib/http";
+import { isBlockedPair } from "@/lib/blocks-server";
+import { MAX_ACTIVE_DEVICES } from "@/lib/devices-server";
 import type { RowDataPacket } from "mysql2";
 
 type KeyRow = RowDataPacket & {
@@ -30,7 +32,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ userId:
         LIMIT 1`,
       [u.id, target, target, u.id],
     );
-    if (!friend) return bad("Brak dostępu.", 403);
+    if (!friend || (await isBlockedPair(u.id, target))) return bad("Brak dostępu.", 403);
   }
 
   // Zwracamy NAJNOWSZE urządzenie (po ostatniej aktywności / utworzeniu) jako pierwsze.
@@ -41,7 +43,8 @@ export async function GET(_req: Request, { params }: { params: Promise<{ userId:
        FROM devices d
        JOIN device_keys dk ON dk.device_id = d.id
       WHERE d.user_id = ?
-      ORDER BY COALESCE(d.last_seen_at, d.created_at) DESC, d.created_at DESC`,
+      ORDER BY COALESCE(d.last_seen_at, d.created_at) DESC, d.created_at DESC
+      LIMIT ${MAX_ACTIVE_DEVICES}`,
     [target],
   );
 

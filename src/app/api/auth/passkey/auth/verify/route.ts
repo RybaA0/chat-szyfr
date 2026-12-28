@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { query, queryOne, execute } from "@/lib/db";
-import { setSessionCookie } from "@/lib/auth";
+import { startSession } from "@/lib/auth";
 import { redis, rateLimit } from "@/lib/redis";
 import { ok, bad, clientIp, normEmail } from "@/lib/http";
 import { verifyAuthenticationResponse } from "@simplewebauthn/server";
@@ -70,6 +70,6 @@ export async function POST(req: NextRequest) {
     [verification.authenticationInfo.newCounter, match.id],
   );
 
-  await setSessionCookie({ uid: user.id, ver: true });
+  await startSession(user.id);
   return ok({ ok: true });
 }

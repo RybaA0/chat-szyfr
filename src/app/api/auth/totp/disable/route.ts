@@ -1,6 +1,6 @@
 import { NextRequest } from "next/server";
 import { currentUser } from "@/lib/auth";
-import { verifyTotpForUser, disableTotp } from "@/lib/totp";
+import { verifyTotpForUser, disableTotp, TOTP_BAD, TOTP_LIMITED } from "@/lib/totp";
 import { rateLimit } from "@/lib/redis";
 import { ok, bad } from "@/lib/http";
 
@@ -20,7 +20,9 @@ export async function POST(req: NextRequest) {
   const code = String(body.code || "");
   if (!code) return bad("Podaj kod, aby wyłączyć 2FA.");
 
-  if (!(await verifyTotpForUser(me.id, code))) return bad("Nieprawidłowy kod.", 401);
+  const t = await verifyTotpForUser(me.id, code, { session: me.session_id });
+  if (t === "limited") return bad(TOTP_LIMITED, 429);
+  if (t === "bad") return bad(TOTP_BAD, 401);
 
   await disableTotp(me.id);
   return ok({ ok: true });

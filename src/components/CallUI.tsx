@@ -73,6 +73,7 @@ const CallUI = forwardRef<CallHandle, Props>(function CallUI({ ws, me, peers, co
   async function pushSegment(blob: Blob, mimeType: string) {
     try {
       const r = await fetch("/api/call/summary?mode=transcribe", { method: "POST", headers: { "content-type": "application/octet-stream", "x-mime": mimeType }, body: blob });
+      if (r.status === 429) { setError("Limit spisywania rozmowy wyczerpany, dalsza część nie trafi do podsumowania."); return; }
       if (!r.ok) return;
       const j = await r.json();
       if (j.text && j.text.trim()) transcriptRef.current += (transcriptRef.current ? " " : "") + j.text.trim();
@@ -205,6 +206,25 @@ const CallUI = forwardRef<CallHandle, Props>(function CallUI({ ws, me, peers, co
         setIncoming((i) => (i && i.conversationId === m.conversationId ? null : i));
         if (m.conversationId === mgr.conversationId) { postCallLog(); mgr.leave(); force(); }
       }),
+      // Usunięto rozmowę albo mnie z grupy w trakcie połączenia.
+      ws.on("conversation:deleted", (m: any) => {
+        setIncoming((i) => (i && i.conversationId === m.conversationId ? null : i));
+        if (m.conversationId === mgr.conversationId) { loggedRef.current = true; mgr.leave(); force(); }
+      }),
+      ws.on("call:error", (m: any) => {
+        setIncoming((i) => (i && i.conversationId === m.conversationId ? null : i));
+        if (m.conversationId !== mgr.conversationId) return;
+        if (m.error === "rate_limited") {
+          loggedRef.current = true; // serwer nie zaczął połączenia, więc nie ma czego zapisywać
+          mgr.leave();
+          setError("Za dużo działań naraz. Zadzwoń ponownie za chwilę.");
+        } else if (m.error === "blocked" || m.error === "not_member") {
+          loggedRef.current = true; // nie próbuj dopisywać wpisu do rozmowy, w której nie wolno pisać
+          mgr.leave();
+          setError(m.error === "blocked" ? "Nie można zadzwonić, bo ta rozmowa jest zablokowana." : "Nie należysz już do tej rozmowy.");
+        } else setError("Serwer odrzucił połączenie. Spróbuj ponownie za chwilę.");
+        force();
+      }),
       ws.on("call:declined", (m: any) => { if (m.conversationId === mgr.conversationId) { postCallLog(); mgr.leave(); force(); } }),
       ws.on("call:summary", (m: any) => { if (m.conversationId === mgr.conversationId) setRemoteSummaryOn(m.on ? m.userId : null); }),
       // Po reconnekcie ws (mobile/rwanie sieci) wznów trwającą rozmowę, zamiast ją tracić.
@@ -261,6 +281,14 @@ const CallUI = forwardRef<CallHandle, Props>(function CallUI({ ws, me, peers, co
           </div>
           <button onClick={decline} className="grid size-10 place-items-center rounded-full bg-rose-600 text-white transition active:scale-95" title="Odrzuć"><LuPhoneOff className="size-5" /></button>
           <button onClick={accept} className="grid size-10 place-items-center rounded-full bg-emerald-600 text-white transition active:scale-95" title="Odbierz"><LuPhone className="size-5" /></button>
+        </div>
+      )}
+
+      {/* Błąd, który zakończył połączenie (panel już zamknięty) */}
+      {error && !active && (
+        <div className="anim-slide-down fixed inset-x-0 top-3 z-[60] mx-auto flex w-[min(92vw,26rem)] items-center gap-3 rounded-2xl border border-rose-200 bg-white p-3 text-sm text-rose-600 shadow-2xl dark:border-rose-900 dark:bg-zinc-900">
+          <span className="flex-1">{error}</span>
+          <button className="text-xs underline" onClick={() => setError(null)}>Zamknij</button>
         </div>
       )}
 
