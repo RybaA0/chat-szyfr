@@ -1,0 +1,49 @@
+{
+  "packageId": "eu.kingops.szyfr",
+  "host": "chat.kingops.eu",
+  "name": "Szyfr",
+  "launcherName": "Szyfr",
+  "display": "standalone",
+  "themeColor": "#0F766E",
+  "themeColorDark": "#09090B",
+  "navigationColor": "#09090B",
+  "navigationColorDark": "#09090B",
+  "navigationDividerColor": "#09090B",
+  "navigationDividerColorDark": "#09090B",
+  "backgroundColor": "#09090B",
+  "enableNotifications": false,
+  "startUrl": "/app",
+  "iconUrl": "https://chat.kingops.eu/icon-512.png",
+  "maskableIconUrl": "https://chat.kingops.eu/icon-512.png",
+  "splashScreenFadeOutDuration": 300,
+  "signingKey": {
+    "path": "./android.keystore",
+    "alias": "szyfr"
+  },
+  "appVersionName": "1.0.0",
+  "appVersionCode": 1,
+  "shortcuts": [],
+  "generatorApp": "bubblewrap-cli",
+  "webManifestUrl": "https://chat.kingops.eu/manifest.webmanifest",
+  "fallbackType": "customtabs",
+  "features": {},
+  "alphaDependencies": {
+    "enabled": false
+  },
+  "enableSiteSettingsShortcut": true,
+  "isChromeOSOnly": false,
+  "isMetaQuest": false,
+  "fullScopeUrl": "https://chat.kingops.eu/",
+  "minSdkVersion": 24,
+  "orientation": "portrait",
+  "fingerprints": [
+    {
+      "name": "primary",
+      "value": "63:00:F2:8E:F3:2E:96:44:1A:52:1B:7C:8E:77:5E:DF:36:A4:F5:33:2C:42:D2:81:EB:B3:41:1B:E4:3F:7B:04"
+    }
+  ],
+  "additionalTrustedOrigins": [],
+  "retainedBundles": [],
+  "displayOverride": [],
+  "appVersion": "1.0.0"
+}

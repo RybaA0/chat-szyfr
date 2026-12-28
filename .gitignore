@@ -1,0 +1,29 @@
+node_modules
+.next
+.env
+.env*.local
+storage
+public/sw.js
+public/workbox-*.js
+public/fallback-*.js
+*.log
+
+# klucze, hasła i dane — nigdy do repo
+.env*
+!.env.example
+*.keystore
+*.jks
+*.p12
+*.pem
+keystore.properties
+local.properties
+test-env
+
+# wyniki budowania aplikacji
+.gradle
+android-app/**/build
+twa/**/build
+*.apk
+*.aab
+*.idsig
+*.tsbuildinfo

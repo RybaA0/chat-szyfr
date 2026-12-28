@@ -1,0 +1,10 @@
+[
+  {
+    "relation": ["delegate_permission/common.handle_all_urls"],
+    "target": {
+      "namespace": "android_app",
+      "package_name": "eu.kingops.szyfr",
+      "sha256_cert_fingerprints": ["63:00:F2:8E:F3:2E:96:44:1A:52:1B:7C:8E:77:5E:DF:36:A4:F5:33:2C:42:D2:81:EB:B3:41:1B:E4:3F:7B:04"]
+    }
+  }
+]

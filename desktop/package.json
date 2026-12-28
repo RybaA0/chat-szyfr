@@ -1,0 +1,44 @@
+{
+  "name": "szyfr-desktop",
+  "version": "1.0.0",
+  "productName": "Szyfr",
+  "description": "Szyfr — bezpieczny komunikator E2EE (desktop)",
+  "author": "KingOps",
+  "license": "UNLICENSED",
+  "main": "main.cjs",
+  "scripts": {
+    "start": "electron .",
+    "dist:linux": "electron-builder --linux AppImage --x64",
+    "dist:win": "electron-builder --win portable nsis --x64"
+  },
+  "devDependencies": {
+    "electron": "38.8.6",
+    "electron-builder": "26.18.0"
+  },
+  "build": {
+    "appId": "eu.kingops.szyfr.desktop",
+    "productName": "Szyfr",
+    "copyright": "KingOps",
+    "electronVersion": "38.8.6",
+    "directories": { "output": "release", "buildResources": "build" },
+    "files": ["main.cjs", "package.json"],
+    "asar": true,
+    "linux": {
+      "target": ["AppImage"],
+      "category": "Network",
+      "icon": "build/icon.png",
+      "artifactName": "Szyfr-${version}-x86_64.AppImage"
+    },
+    "win": {
+      "target": [{ "target": "portable", "arch": ["x64"] }, { "target": "nsis", "arch": ["x64"] }],
+      "icon": "build/icon.ico"
+    },
+    "portable": { "artifactName": "Szyfr-${version}-portable.exe" },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "Szyfr-Setup-${version}.exe"
+    }
+  }
+}
