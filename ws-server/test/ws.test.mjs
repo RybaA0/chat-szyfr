@@ -283,6 +283,8 @@ test("blokada w obie strony; grupa bez zmian; bot nie podlega", async () => {
   assert.equal(await count("SELECT last_read_message_id AS n FROM conversation_members WHERE conversation_id = ? AND user_id = ?", [dm, b.uid]), before.id);
 
   // obecność: drugie konto wychodzi i wraca, zablokowany nic nie widzi (mimo wspólnej grupy), trzecie widzi
+  // Discard the initial connection notification before checking the next transition.
+  c.msgs = c.msgs.filter((m) => !(m.type === "presence" && m.userId === b.uid && m.online));
   b.ws.close(); await b.closed;
   assert.equal((await c.get((m) => m.type === "presence" && m.userId === b.uid)).online, false);
   b = await connect(b.uid);

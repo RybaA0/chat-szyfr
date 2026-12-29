@@ -1,6 +1,6 @@
 "use client";
+import { logoutAndRedirect } from "@/lib/logout";
 import { useEffect, useState } from "react";
-import { useRouter } from "next/navigation";
 import { LuLock, LuLogOut, LuShieldCheck } from "react-icons/lu";
 import ThemeToggle from "./ThemeToggle";
 import { loadOrCreateDeviceKeys, publicBundle, safetyNumber, getDeviceId, setDeviceId } from "@/lib/crypto";
@@ -8,7 +8,6 @@ import { loadOrCreateDeviceKeys, publicBundle, safetyNumber, getDeviceId, setDev
 type Me = { id: string; username: string; displayName: string | null; avatarUrl: string | null };
 
 export default function AppShell({ me }: { me: Me }) {
-  const router = useRouter();
   const [fp, setFp] = useState<string>("");
   const [status, setStatus] = useState("Przygotowuję klucze urządzenia…");
 
@@ -38,8 +37,7 @@ export default function AppShell({ me }: { me: Me }) {
   }, []);
 
   const logout = async () => {
-    await fetch("/api/auth/logout", { method: "POST" });
-    router.push("/login");
+    await logoutAndRedirect();
   };
 
   return (

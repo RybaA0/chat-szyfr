@@ -45,10 +45,18 @@ export async function proxy(req: NextRequest) {
   // Mutacje — sprawdź CSRF tylko dla /api, resztę przepuść.
   if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
     if (path.startsWith("/api") && !sameOrigin(req.headers)) return NextResponse.json({ error: CSRF_ERROR }, { status: 403 });
-    return NextResponse.next();
+    if (path.startsWith("/api")) return NextResponse.next();
   }
 
-  const res = NextResponse.next();
+  // Next reads the nonce from the forwarded CSP when rendering framework scripts.
+  const headers = new Headers(req.headers);
+  const nonce = Buffer.from(crypto.randomUUID()).toString("base64");
+  const policy = `default-src 'self'; script-src 'self' 'nonce-${nonce}'${process.env.NODE_ENV === 'development' ? " 'unsafe-eval'" : ''}; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' wss://chat.zeusai.pl; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'`;
+  headers.set("Content-Security-Policy", policy);
+  headers.set("x-nonce", nonce);
+  const res = NextResponse.next({ request: { headers } });
+  res.headers.set("Content-Security-Policy", policy);
+  res.headers.set("Cache-Control", "private, no-store");
 
   // Przesuwana sesja: odśwież cookie na nawigacji po stronie (nie dla /api ani zasobów).
   if (method === "GET" && !path.startsWith("/api") && req.headers.get("sec-fetch-dest") === "document") {

@@ -4,21 +4,23 @@ const withPWA = withPWAInit({
   dest: "public",
   disable: process.env.NODE_ENV === "development",
   register: true,
-  cacheOnFrontEndNav: true,
-  aggressiveFrontEndNavCaching: true,
+  cacheStartUrl: false,
+  dynamicStartUrl: false,
+  cacheOnFrontEndNav: false,
+  aggressiveFrontEndNavCaching: false,
   reloadOnOnline: true,
   workboxOptions: {
-    // E2EE: never cache API responses (they carry tokens/ciphertext). Only shell + static assets.
-    navigateFallback: "/offline",
+    importScripts: ["/cache-cleanup.js"],
     runtimeCaching: [
       {
-        urlPattern: ({ url }) => url.pathname.startsWith("/api/") || url.pathname.startsWith("/ws"),
+        urlPattern: ({ request }) => request.mode === "navigate",
         handler: "NetworkOnly",
+        options: { precacheFallback: { fallbackURL: "/offline.html" } },
       },
       {
-        urlPattern: ({ request }) => ["style", "script", "worker", "font", "image"].includes(request.destination),
-        handler: "StaleWhileRevalidate",
-        options: { cacheName: "static-assets" },
+        urlPattern: ({ url }) => url.origin === self.location.origin && url.pathname.startsWith("/_next/static/") && !url.search,
+        handler: "CacheFirst",
+        options: { cacheName: "szyfr-static-v2", expiration: { maxEntries: 160 } },
       },
     ],
   },
@@ -34,6 +36,8 @@ const nextConfig = {
   async headers() {
     const noStore = [{ key: "Cache-Control", value: "no-cache, no-store, must-revalidate" }];
     return [
+      { source: "/api/:path*", headers: noStore },
+      { source: "/cache-cleanup.js", headers: noStore },
       // Pliki service workera: zawsze świeże, żeby aktualizacje wchodziły od razu.
       { source: "/sw.js", headers: noStore },
       { source: "/:file(workbox-.*\\.js)", headers: noStore },
@@ -49,14 +53,7 @@ const nextConfig = {
           // Mikrofon + udostępnianie ekranu (i kamera na przyszłe wideo) dozwolone TYLKO dla własnego origin —
           // to osobna bramka niż zgoda WebView/OS; bez (self) przeglądarka blokuje getUserMedia/getDisplayMedia.
           { key: "Permissions-Policy", value: "geolocation=(), microphone=(self), camera=(self), display-capture=(self)" },
-          // CSP: restrykcyjna, ale zgodna z Next 15 + next-pwa + WebCrypto + nasz WebSocket.
-          // 'unsafe-inline' bo Next inline'uje część skryptów/styli (hydration, bootstrap) —
-          // docelowo do zastąpienia przez nonce per-request. blob: dla workerów PWA i pobierania plików.
-          {
-            key: "Content-Security-Policy",
-            value:
-              "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self' wss://chat.zeusai.pl; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
-          },
+
         ],
       },
     ];

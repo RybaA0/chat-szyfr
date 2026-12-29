@@ -1,4 +1,5 @@
 "use client";
+import { logoutAndRedirect } from "@/lib/logout";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { LuLock, LuLogOut, LuUserPlus, LuSend, LuShieldCheck, LuTrash2, LuDownload, LuUsers, LuSettings, LuTriangleAlert, LuCheck, LuX, LuArrowLeft, LuMenu, LuMessageSquare, LuPencil, LuCamera, LuCheckCheck, LuClock, LuEllipsisVertical, LuTimer, LuMic, LuPlay, LuPause, LuPlus, LuImage, LuFile, LuAtSign, LuMail, LuHash, LuCalendarPlus, LuSparkles, LuCalendarClock, LuUserRound, LuHand, LuPhone, LuBan, LuRotateCw } from "react-icons/lu";
@@ -291,7 +292,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
 
   // Lekki log informacyjny na serwer (diagnostyka ws/połączenia).
   function logInfo(what: string) {
-    try { fetch("/api/clientlog", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ where: "info", message: what }) }); } catch { /* ignore */ }
+    void fetch("/api/clientlog", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ where: "info", message: what }) }).catch(() => {});
   }
 
   // Pokaż błąd użytkownikowi + zgłoś na serwer (logi pm2) do diagnostyki.
@@ -299,7 +300,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
     const message = e instanceof Error ? e.message : String(e);
     const stack = e instanceof Error ? e.stack || "" : "";
     setErr(`${where}: ${message}`);
-    try { fetch("/api/clientlog", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ where, message, stack }) }); } catch { /* ignore */ }
+    void fetch("/api/clientlog", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ where, message, stack }) }).catch(() => {});
     // eslint-disable-next-line no-console
     console.error("[Szyfr]", where, e);
   }
@@ -1087,7 +1088,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
     openGroup({ ...conversation, type: "group" });
   }
 
-  const logout = async () => { lockAllChats(); wsRef.current?.close(); await fetch("/api/auth/logout", { method: "POST" }); router.push("/login"); };
+  const logout = async () => { lockAllChats(); wsRef.current?.close(); await logoutAndRedirect(); };
 
   // Rozmowy widoczne (bez „usuniętych" lokalnie).
   const visibleConvos = convos.filter((c) => !hiddenConvs.includes(c.id));
