@@ -1,0 +1,11 @@
+import assert from "node:assert/strict";
+import {installIndexedDB} from "./test-hooks.mjs";
+installIndexedDB();
+const {pinPeerFingerprint:pin}=await import("../src/lib/ratchet.ts");
+assert.equal((await pin("peer","original")).firstTime,true);
+assert.equal((await pin("peer","other")).changed,true);
+assert.equal((await pin("peer","other")).changed,true);
+assert.equal((await pin("peer","original")).changed,false);
+await pin("peer","other",true);
+assert.equal((await pin("peer","other")).changed,false);
+console.log("PASS fingerprint changes require confirmation");

@@ -1,3 +1,4 @@
+import { scoped } from "./vault";
 /**
  * PIN czatu: lokalna blokada pojedynczej rozmowy na tym urządzeniu.
  *
@@ -137,7 +138,7 @@ const STORES: Store[] = ["locks", "attempts", "cuts"];
 
 function idb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB, 1);
+    const req = indexedDB.open(scoped(DB), 1);
     req.onupgradeneeded = () => { for (const s of STORES) if (!req.result.objectStoreNames.contains(s)) req.result.createObjectStore(s); };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);

@@ -1,3 +1,4 @@
+import { scoped, protect, reveal } from "./vault";
 /**
  * Klient E2EE (WebCrypto). Działa w przeglądarce.
  * - Tożsamość urządzenia: para X25519 (wymiana) + para Ed25519 (podpisy).
@@ -179,11 +180,11 @@ const STORE = "device";
 
 function idb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    const req = indexedDB.open(scoped(DB_NAME), DB_VERSION);
     req.onupgradeneeded = () => {
       const db = req.result;
       for (const name of ["device", "ratchet", "pins"]) {
-        if (db.objectStoreNames.contains(name)) db.deleteObjectStore(name);
+        if (db.objectStoreNames.contains(name)) continue;
         db.createObjectStore(name);
       }
     };
@@ -192,6 +193,7 @@ function idb(): Promise<IDBDatabase> {
   });
 }
 async function idbSet(k: string, v: unknown): Promise<void> {
+  v = await protect("device:"+k, v);
   const db = await idb();
   await new Promise<void>((res, rej) => {
     const tx = db.transaction(STORE, "readwrite");
@@ -205,7 +207,7 @@ async function idbGet<T>(k: string): Promise<T | undefined> {
   return new Promise((res, rej) => {
     const tx = db.transaction(STORE, "readonly");
     const r = tx.objectStore(STORE).get(k);
-    r.onsuccess = () => res(r.result as T);
+    r.onsuccess = () => res(reveal<T>("device:"+k, r.result));
     r.onerror = () => rej(r.error);
   });
 }

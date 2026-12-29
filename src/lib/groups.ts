@@ -126,6 +126,7 @@ export async function loadGroupKeys(conversationId: string, myKeys: DeviceKeys):
 
   const keys = new Map<number, Uint8Array>();
   for (const e of envelopes) {
+    if (!Number.isSafeInteger(e.keyEpoch) || e.keyEpoch < 1 || (data.keyEpoch !== undefined && e.keyEpoch > data.keyEpoch)) continue;
     if (keys.has(e.keyEpoch)) continue; // mamy już klucz dla tej epoki
     // Nadawcy, który opuścił grupę, nie ma już na liście urządzeń — wtedy jego klucz publiczny podaje koperta.
     const senderPub = pubByDevice.get(e.senderDeviceId) ?? (e.senderX25519 ? unb64u(e.senderX25519) : undefined);
@@ -137,7 +138,7 @@ export async function loadGroupKeys(conversationId: string, myKeys: DeviceKeys):
         iv: b64u(stdB64ToBytes(e.nonce)),
       };
       const raw = await unwrapGroupKey(myKeys, senderPub, env);
-      keys.set(e.keyEpoch, raw);
+      if(raw.length===32) keys.set(e.keyEpoch, raw);
     } catch {
       // Koperta nie dla nas / uszkodzona — pomijamy, próbujemy kolejne.
       continue;

@@ -1,4 +1,5 @@
 "use client";
+import { unlock } from "@/lib/vault";
 import { logoutAndRedirect } from "@/lib/logout";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
@@ -8,10 +9,10 @@ import { getJSON, postJSON } from "@/lib/api";
 import { WsClient, serverClockKnown, serverNow } from "@/lib/ws-client";
 import CallUI, { type CallHandle } from "@/components/CallUI";
 import {
-  loadOrCreateDeviceKeys, publicBundle, safetyNumber, getDeviceId, setDeviceId,
+  fingerprintOf, loadOrCreateDeviceKeys, publicBundle, safetyNumber, getDeviceId, setDeviceId,
   encryptFile, decryptFile, unb64u, generateGroupKey, encryptWithRawKey, decryptWithRawKey, type DeviceKeys,
 } from "@/lib/crypto";
-import { ratchetEncrypt, ratchetDecrypt, pinPeerFingerprint, resetRatchetSession, clearRatchetAndPins } from "@/lib/ratchet";
+import { ratchetEncrypt, ratchetDecrypt, pinPeerFingerprint, resetRatchetSession } from "@/lib/ratchet";
 import { distributeGroupKey, syncGroupKeys, type GroupKeyState } from "@/lib/groups";
 import {
   cacheMsg, getCached, deleteCached, setCachedExpiry, purgeExpired, clearConvCache, toMs,
@@ -169,17 +170,12 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
   useEffect(() => {
     (async () => {
       try {
+        await unlock(me.id);
         const keys = await loadOrCreateDeviceKeys();
         keysRef.current = keys;
         const deviceId = await getDeviceId();
         const r = await postJSON<{ deviceId: string }>("/api/devices/register", { deviceId, bundle: publicBundle(keys), name: navigator.userAgent.slice(0, 60) });
         if (r.deviceId && r.deviceId !== deviceId) await setDeviceId(r.deviceId);
-        // Jednorazowy „clean slate": wyczyść stary stan ratchet+pins (NIE tożsamość),
-        // bo wcześniejszy churn tożsamości rozjechał sesje między stronami.
-        if (!localStorage.getItem("szyfr_ratchet_reset_v2")) {
-          try { await clearRatchetAndPins(); } catch { /* ignore */ }
-          localStorage.setItem("szyfr_ratchet_reset_v2", "1");
-        }
         const ws = new WsClient();
         wsRef.current = ws;
         setWsReady(true); // CallUI może już podpiąć sygnalizację połączeń
@@ -307,10 +303,9 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
 
   // Rozwiąż kontekst DM (klucz peera), by odszyfrować wiadomość poza aktywną rozmową.
   // Grupy pomijamy (null) — ich historia jest re-pobieralna z serwera przy otwarciu.
-  // `senderKey`: klucz dołączony przez serwer do wiadomości — zapas, gdy API go nie poda (blokada, brak znajomości, błąd
-  // sieci). Bez niego wiadomość przepadłaby, bo serwer nie dostarcza jej drugi raz.
-  async function resolveDirectContext(conversationId: string, peerUserId: string, senderKey?: string): Promise<Active | null> {
-    const spare: Active | null = senderKey ? { convo: { id: conversationId, type: "direct" }, type: "direct", peerXPub: unb64u(senderKey), peerUserId } : null;
+  // Only accept the validated device bundle, never an unverified fallback key.
+  async function resolveDirectContext(conversationId: string, peerUserId: string): Promise<Active | null> {
+
     try {
       let convo = convosRef.current.find((c) => c.id === conversationId);
       if (!convo) {
@@ -318,16 +313,18 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
         convosRef.current = j.conversations || [];
         convo = convosRef.current.find((c) => c.id === conversationId);
       }
-      if (!convo) return spare;
+      if (!convo) return null;
       if (convo.type !== "direct") return null;
       let peerXPub = peerKeyCache.current.get(peerUserId);
       if (!peerXPub) {
-        const kr = await getJSON<{ devices: { x25519: string }[] }>(`/api/keys/${peerUserId}`);
-        const dev = kr.devices?.[0]; if (!dev) return spare;
-        peerXPub = unb64u(dev.x25519); peerKeyCache.current.set(peerUserId, peerXPub);
+        const kr = await getJSON<{ devices: { x25519: string; ed25519:string; fingerprint:string }[] }>(`/api/keys/${peerUserId}`);
+        const dev = kr.devices?.[0]; if (!dev) return null;
+        peerXPub = unb64u(dev.x25519);
+        if(await fingerprintOf(peerXPub,unb64u(dev.ed25519))!==dev.fingerprint || (await pinPeerFingerprint(peerUserId,dev.fingerprint)).changed)return null;
+        peerKeyCache.current.set(peerUserId, peerXPub);
       }
       return { convo, type: "direct", peerXPub, peerUserId };
-    } catch { return spare; }
+    } catch { return null; }
   }
 
   // --- odbiór ---
@@ -348,7 +345,7 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
     // Wiadomość systemowa (zadanie od „Szyfr AI") — jawny JSON, bez odszyfrowywania.
     const isSystem = m.contentKind === "system";
     // Kontekst do odszyfrowania: aktywna rozmowa, albo (dla DM) rozwiązany w tle.
-    const ctx: Active | null = isSystem ? null : (activeMatch && (a!.type === "group" || a!.peerXPub) ? a : (!m.deletedForAll && !mine && m.senderId !== BOT_ID ? await resolveDirectContext(m.conversationId, m.senderId, m.senderKey) : null));
+    const ctx: Active | null = isSystem ? null : (activeMatch && (a!.type === "group" || a!.peerXPub) ? a : (!m.deletedForAll && !mine && m.senderId !== BOT_ID ? await resolveDirectContext(m.conversationId, m.senderId) : null));
 
     let msg: Msg | null = null;
     if (m.deletedForAll) msg = { id, senderId: m.senderId, mine, kind: "text", createdAt: m.createdAt, deleted: true };
@@ -532,10 +529,17 @@ export default function Messenger({ me, isAdmin }: { me: Me; isAdmin?: boolean }
       const dev = keysResp.devices?.[0];
       if (!dev) throw new Error("Rozmówca nie ma jeszcze kluczy urządzenia (niech otworzy aplikację).");
       const peerXPub = unb64u(dev.x25519);
+      if(await fingerprintOf(peerXPub,unb64u(dev.ed25519))!==dev.fingerprint) throw Error("Nieprawidłowy odcisk urządzenia.");
       const pin = await pinPeerFingerprint(peer.id, dev.fingerprint);
-      if (pin.changed) await resetRatchetSession(conversation.id);
       const myFp = keysRef.current!.fingerprint;
       const peerFp = await sha256hexStr([myFp, dev.fingerprint].sort().join(""));
+      if(pin.changed){
+        const expected=safetyNumber(peerFp);
+        const entered=await askForCode("Klucz rozmówcy zmienił się. Poproś rozmówcę o kod bezpieczeństwa innym zaufanym kanałem i wpisz go tutaj. Anuluj, aby zablokować zmianę.");
+        if(!entered || entered.replace(/\s/g,"")!==expected.replace(/\s/g,""))throw Error("Nie potwierdzono zmiany klucza.");
+        await resetRatchetSession(conversation.id);
+        await pinPeerFingerprint(peer.id,dev.fingerprint,true);
+      }
       const a: Active = { convo: { ...conversation, other: peer }, type: "direct", peerXPub, peerFp, peerUserId: peer.id, keyChanged: pin.changed };
       peerKeyCache.current.set(peer.id, peerXPub);
       setExpire(loadExpire(conversation.id));
@@ -2346,4 +2350,35 @@ function NewGroup({ friends, onCreate, onClose }: { friends: Peer[]; onCreate: (
       </div>
     </div>
   );
+}
+
+function askForCode(message: string): Promise<string | null> {
+  return new Promise(resolve => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "rounded-xl p-6 max-w-sm";
+    const form = document.createElement("form");
+    form.method = "dialog";
+    const label = document.createElement("label");
+    label.textContent = message;
+    const field = document.createElement("input");
+    field.className = "input my-3";
+    field.autocomplete = "off";
+    field.inputMode = "numeric";
+    label.append(field);
+    const accept = document.createElement("button");
+    accept.textContent = "Sprawdź kod";
+    accept.value = "check";
+    const cancel = document.createElement("button");
+    cancel.className = "ml-4";
+    cancel.textContent = "Anuluj";
+    cancel.value = "cancel";
+    form.append(label, accept, cancel);
+    dialog.append(form);
+    dialog.onclose = () => {
+      resolve(dialog.returnValue === "check" ? field.value : null);
+      dialog.remove();
+    };
+    document.body.append(dialog);
+    dialog.showModal();
+  });
 }

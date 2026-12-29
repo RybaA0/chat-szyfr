@@ -12,33 +12,65 @@
     "dist:win": "electron-builder --win portable nsis --x64"
   },
   "devDependencies": {
-    "electron": "38.8.6",
+    "electron": "45.8.2",
     "electron-builder": "26.18.0"
   },
   "build": {
     "appId": "eu.kingops.szyfr.desktop",
     "productName": "Szyfr",
     "copyright": "KingOps",
-    "electronVersion": "38.8.6",
-    "directories": { "output": "release", "buildResources": "build" },
-    "files": ["main.cjs", "package.json"],
+    "electronVersion": "45.8.2",
+    "directories": {
+      "output": "release",
+      "buildResources": "build"
+    },
+    "files": [
+      "main.cjs",
+      "package.json"
+    ],
     "asar": true,
     "linux": {
-      "target": ["AppImage"],
+      "target": [
+        "AppImage"
+      ],
       "category": "Network",
       "icon": "build/icon.png",
       "artifactName": "Szyfr-${version}-x86_64.AppImage"
     },
     "win": {
-      "target": [{ "target": "portable", "arch": ["x64"] }, { "target": "nsis", "arch": ["x64"] }],
+      "target": [
+        {
+          "target": "portable",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        }
+      ],
       "icon": "build/icon.ico"
     },
-    "portable": { "artifactName": "Szyfr-${version}-portable.exe" },
+    "portable": {
+      "artifactName": "Szyfr-${version}-portable.exe"
+    },
     "nsis": {
       "oneClick": false,
       "perMachine": false,
       "allowToChangeInstallationDirectory": true,
       "artifactName": "Szyfr-Setup-${version}.exe"
+    }
+  },
+  "overrides": {
+    "semver@7": "7.8.6",
+    "tar": "8.2.3",
+    "minimatch@10": "11.0.30",
+    "minimatch@9": "11.0.30",
+    "app-builder-lib": {
+      "semver": "7.8.6"
     }
   }
 }

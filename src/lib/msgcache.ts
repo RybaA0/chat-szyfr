@@ -1,4 +1,5 @@
 "use client";
+import { scoped, protect, reveal } from "./vault";
 /**
  * Lokalny cache ODSZYFROWANYCH wiadomości (IndexedDB, osobna baza „szyfr-msg").
  * Potrzebny dla Double Ratchet: po użyciu klucze są kasowane (PFS), więc wiadomości
@@ -22,7 +23,7 @@ const STORE = "msgs";
 
 function idb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB, 1);
+    const req = indexedDB.open(scoped(DB), 1);
     req.onupgradeneeded = () => req.result.createObjectStore(STORE);
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
@@ -45,7 +46,7 @@ async function withStore(mode: IDBTransactionMode, body: (s: IDBObjectStore) => 
 async function readEntry(key: string): Promise<Entry | undefined> {
   let out: Entry | undefined;
   await withStore("readonly", (s) => { const r = s.get(key); r.onsuccess = () => { out = r.result as Entry | undefined; }; });
-  return out;
+  return reveal<Entry | undefined>("msgs:"+key,out as any);
 }
 async function readConv(convId: string): Promise<[string, Entry][]> {
   const out: [string, Entry][] = [];
@@ -53,7 +54,7 @@ async function readConv(convId: string): Promise<[string, Entry][]> {
     const cur = s.openCursor(convRange(convId));
     cur.onsuccess = () => { const c = cur.result; if (!c) return; out.push([String(c.key), c.value as Entry]); c.continue(); };
   });
-  return out;
+  return Promise.all(out.map(async ([key,v]):Promise<[string,Entry]>=>[key,await reveal<Entry>("msgs:"+key,v as any)]));
 }
 const convRange = (convId: string) => IDBKeyRange.bound(`${convId}:`, `${convId}:\uffff`);
 const isSealed = (e: Entry): e is Sealed & { expiresAt?: number } => (e as Sealed).enc === 1;
@@ -77,7 +78,8 @@ export function cacheMsg(convId: string, msgId: string | number, payload: Cached
     const lock = await getLock(convId);
     const entry: Entry = lock ? await seal(lock.pub, key, payload) : { ...payload };
     if (exp !== undefined) { entry.expiresAt = exp; nextExpiry = Math.min(nextExpiry, exp); }
-    await withStore("readwrite", (s) => { s.put(entry, key); });
+    const boxed=await protect("msgs:"+key,entry);
+    await withStore("readwrite", (s) => { s.put(boxed, key); });
   });
 }
 
@@ -141,7 +143,8 @@ export function clearConvCache(convId: string): Promise<void> {
 // ───────────────────────── PIN czatu (blokada + cache razem) ─────────────────────────
 
 // Podmień wpisy, ale tylko te, które nadal istnieją (nie wskrzeszaj skasowanych w międzyczasie).
-function replaceEntries(list: [string, Entry][]): Promise<void> {
+async function replaceEntries(list: [string, Entry][]): Promise<void> {
+  list=await Promise.all(list.map(async ([k,v]):Promise<[string,Entry]>=>[k,await protect("msgs:"+k,v)]));
   return withStore("readwrite", (s) => {
     for (const [key, entry] of list) { const r = s.getKey(key); r.onsuccess = () => { if (r.result !== undefined) s.put(entry, key); }; }
   });

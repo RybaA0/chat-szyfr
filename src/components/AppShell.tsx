@@ -1,4 +1,5 @@
 "use client";
+import { unlock } from "@/lib/vault";
 import { logoutAndRedirect } from "@/lib/logout";
 import { useEffect, useState } from "react";
 import { LuLock, LuLogOut, LuShieldCheck } from "react-icons/lu";
@@ -15,6 +16,7 @@ export default function AppShell({ me }: { me: Me }) {
   useEffect(() => {
     (async () => {
       try {
+        await unlock(me.id);
         const keys = await loadOrCreateDeviceKeys();
         setFp(keys.fingerprint);
         const bundle = publicBundle(keys);

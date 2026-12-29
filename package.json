@@ -13,7 +13,7 @@
   "dependencies": {
     "@noble/curves": "^2.5.1",
     "@simplewebauthn/browser": "11.0.0",
-    "@simplewebauthn/server": "11.0.0",
+    "@simplewebauthn/server": "13.3.3",
     "argon2": "0.41.1",
     "ioredis": "5.4.1",
     "jose": "5.9.6",
@@ -43,6 +43,11 @@
   },
   "overrides": {
     "sharp": "^0.35.6",
-    "postcss": "^8.5.35"
+    "postcss": "^8.5.35",
+    "workbox-build": "7.4.1",
+    "serialize-javascript": "7.1.7",
+    "semver@7": "7.8.6",
+    "minimatch@10": "11.0.30",
+    "glob": "15.0.18"
   }
 }

@@ -7,5 +7,6 @@ export async function logoutAndRedirect() {
     return;
   }
   // Drop the in-memory router cache without deleting device keys.
+  try { localStorage.setItem("szyfr-ended", String(Date.now())); } catch {}
   window.location.replace("/login");
 }

@@ -1,3 +1,4 @@
+import { scoped, protect, reveal } from "./vault";
 /**
  * Perfect Forward Secrecy dla komunikatora „Szyfr" — Double Ratchet w stylu Signala.
  *
@@ -283,21 +284,22 @@ const STORE_PINS = "pins";
 
 function ensureStores(db: IDBDatabase): void {
   for (const name of ["device", STORE_RATCHET, STORE_PINS]) {
-    if (db.objectStoreNames.contains(name)) db.deleteObjectStore(name);
+    if (db.objectStoreNames.contains(name)) continue;
     db.createObjectStore(name);
   }
 }
 
 function idb(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    const req = indexedDB.open(scoped(DB_NAME), DB_VERSION);
     req.onupgradeneeded = () => ensureStores(req.result);
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error);
   });
 }
 
-function idbSet(store: string, k: string, v: unknown): Promise<void> {
+async function idbSet(store: string, k: string, v: unknown): Promise<void> {
+  v = await protect(store+":"+k, v);
   return idb().then(
     (db) =>
       new Promise<void>((res, rej) => {
@@ -315,7 +317,7 @@ function idbGet<T>(store: string, k: string): Promise<T | undefined> {
       new Promise<T | undefined>((res, rej) => {
         const tx = db.transaction(store, "readonly");
         const r = tx.objectStore(store).get(k);
-        r.onsuccess = () => res(r.result as T);
+        r.onsuccess = () => res(reveal<T>(store+":"+k, r.result));
         r.onerror = () => rej(r.error);
       }),
   );
@@ -396,12 +398,13 @@ export async function clearRatchetAndPins(): Promise<void> {
 /**
  * Zapamiętaj/porównaj ostatni znany fingerprint urządzenia peera (store „pins").
  * - firstTime=true  → pierwszy raz widzimy tego peera (zapisano).
- * - changed=true     → fingerprint różni się od zapisanego (możliwa PODMIANA KLUCZA / MITM); zapisano nowy.
+ * - changed=true     → fingerprint różni się od zapisanego (możliwa PODMIANA KLUCZA / MITM); wymaga osobnego potwierdzenia.
  * - oba false        → bez zmian.
  */
 export async function pinPeerFingerprint(
   peerUserId: string,
   fingerprint: string,
+  verified = false,
 ): Promise<{ changed: boolean; firstTime: boolean }> {
   const existing = await idbGet<string>(STORE_PINS, peerUserId);
   if (existing === undefined) {
@@ -409,6 +412,7 @@ export async function pinPeerFingerprint(
     return { changed: false, firstTime: true };
   }
   if (existing !== fingerprint) {
+    if (!verified) return {changed:true,firstTime:false};
     await idbSet(STORE_PINS, peerUserId, fingerprint);
     return { changed: true, firstTime: false };
   }
